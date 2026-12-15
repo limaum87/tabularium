@@ -142,11 +142,12 @@ def names_match(expected_hostname, remote_name):
     return expected == remote
 
 
-def resolve_ip(target, timeout_sec=5):
-    """Resolve o IP de um target (mesma resolução usada pela conexão WinRM)
+def resolve_ips(target, timeout_sec=5):
+    """Resolve todos os candidatos de um target
     com prazo controlado: roda numa thread daemon e desiste após timeout_sec
     para não travar varreduras/coletas sequenciais com resolver lento.
-    Retorna None se não resolver ou estourar o prazo."""
+    Retorna lista vazia se não resolver ou estourar o prazo.
+    Preserva a ordem do DNS, com IPv4 antes de IPv6."""
     import socket
     import threading
     holder = []
@@ -154,23 +155,52 @@ def resolve_ip(target, timeout_sec=5):
     def _worker():
         try:
             infos = socket.getaddrinfo(target, None)
-            ip = None
-            for af, _, _, _, addr in infos:
-                if af == socket.AF_INET:
-                    ip = addr[0]
-                    break
-            if ip is None and infos:
-                ip = infos[0][4][0]
-            holder.append(ip)
+            ips = []
+            for family in (socket.AF_INET, socket.AF_INET6):
+                for af, _, _, _, addr in infos:
+                    if af == family and addr[0] not in ips:
+                        ips.append(addr[0])
+            holder.append(ips)
         except Exception:
-            holder.append(None)
+            holder.append([])
 
     t = threading.Thread(target=_worker, daemon=True)
     t.start()
     t.join(timeout=timeout_sec)
     if t.is_alive():
-        return None  # prazo estourou; a thread daemon não bloqueia o chamador
-    return holder[0] if holder else None
+        return []  # prazo estourou; a thread daemon não bloqueia o chamador
+    return holder[0] if holder else []
+
+
+def resolve_ip(target, timeout_sec=5):
+    """Primeiro candidato do DNS, apenas para observação/diagnóstico, não confirmação."""
+    ips = resolve_ips(target, timeout_sec)
+    return ips[0] if ips else None
+
+
+def select_confirmed_ip(candidates, network):
+    """Interseção do DNS com os IPs informados pela máquina na sessão validada.
+
+    Desempate independente da ordem do DNS/adaptadores: menor IPv4 numérico;
+    sem IPv4 em comum, menor IPv6 numérico. DNS sozinho nunca confirma um IP.
+    """
+    import ipaddress
+
+    def parse_ip(value):
+        try:
+            return ipaddress.ip_address(value.strip())
+        except ValueError:
+            return None
+
+    machine_ips = {
+        ip for n in network for part in (n.get("ip") or "").split(",")
+        if (ip := parse_ip(part)) is not None
+    }
+    common = {
+        ip for candidate in candidates
+        if (ip := parse_ip(candidate)) is not None and ip in machine_ips
+    }
+    return str(min(common, key=lambda ip: (ip.version, int(ip)))) if common else None
 
 
 def _ps_identity():

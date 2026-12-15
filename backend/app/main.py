@@ -89,6 +89,8 @@ def _run_ping_sweep(log=False):
             host.last_ping = now
             # Registra o que o DNS diz hoje sobre o hostname (não regrava o IP do host —
             # o ping não confirma identidade; serve só para detectar divergência).
+            # Guarda o primeiro A (ou IPv6 sem A); alerta compara com essa observação,
+            # inclusive se outro A foi corroborado pela máquina durante a coleta.
             # resolve_ip tem prazo controlado (thread + timeout) para não travar a
             # varredura com resolver lento/indisponível.
             host.dns_ip = resolve_ip(host.hostname)
@@ -170,7 +172,7 @@ def _run_auto_collect():
         _ps_hardware, _ps_disks, _ps_network,
         _ps_windows_license, _ps_office_license, _ps_software,
         _ps_anydesk, _ps_ultravnc,
-        is_ip_address, resolve_ip, require_host_identity, HostIdentityError,
+        is_ip_address, resolve_ips, select_confirmed_ip, require_host_identity, HostIdentityError,
     )
     import json as json_mod
 
@@ -298,17 +300,11 @@ def _run_auto_collect():
                 total_fail += 1
 
             # IP CONFIRMADO — a resolução DNS sozinha não confirma o destino da
-            # conexão validada: grava só se o IP resolvido estiver entre os IPs
+            # conexão validada: considera todos os candidatos, mas grava só entre os IPs
             # que a própria máquina informou na coleta (sessão validada).
             try:
-                resolved_now = resolve_ip(target)
-                machine_ips = set()
-                for n in network:
-                    for part in (n.get("ip") or "").split(","):
-                        part = part.strip()
-                        if part:
-                            machine_ips.add(part)
-                if resolved_now and resolved_now in machine_ips:
+                resolved_now = select_confirmed_ip(resolve_ips(target), network)
+                if resolved_now:
                     host_obj.ip_address = resolved_now
                     host_obj.ip_updated_at = now
                     db.commit()

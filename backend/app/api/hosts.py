@@ -727,7 +727,7 @@ def _collect_stream_winrm(host_id: int, host, db: Session):
         _ps_hardware, _ps_disks, _ps_network,
         _ps_windows_license, _ps_office_license, _ps_software,
         _ps_anydesk, _ps_ultravnc,
-        is_ip_address, resolve_ip, require_host_identity, HostIdentityError,
+        is_ip_address, resolve_ips, select_confirmed_ip, require_host_identity, HostIdentityError,
     )
 
     cfg = _get_settings(db)
@@ -868,17 +868,11 @@ def _collect_stream_winrm(host_id: int, host, db: Session):
         # ---- IP CONFIRMADO ----
         # A resolução DNS sozinha não confirma o destino da conexão validada
         # (múltiplos A/dual stack podem apontar para outro endereço): grava como
-        # confirmado só se o IP resolvido estiver entre os IPs que a própria
+        # confirmado só entre os candidatos DNS presentes nos IPs que a própria
         # máquina informou na coleta (sessão validada).
         try:
-            resolved_now = resolve_ip(target)
-            machine_ips = set()
-            for n in network:
-                for part in (n.get("ip") or "").split(","):
-                    part = part.strip()
-                    if part:
-                        machine_ips.add(part)
-            if resolved_now and resolved_now in machine_ips:
+            resolved_now = select_confirmed_ip(resolve_ips(target), network)
+            if resolved_now:
                 host_obj.ip_address = resolved_now
                 host_obj.ip_updated_at = datetime.utcnow()
                 db.commit()
