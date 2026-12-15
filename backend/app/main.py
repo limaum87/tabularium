@@ -357,22 +357,32 @@ def _run_auto_collect():
             # PATCHES (KBs + updates pendentes)
             try:
                 from app.collector.winrm_collect import scan_host_patches
+                from app.core.patch_updates import normalize_update_type, compute_pending_counts
                 patches = scan_host_patches(host.hostname, cfg)
                 hotfixes = patches.get("hotfixes", [])
                 pending = patches.get("pending", [])
                 st = patches.get("status", {})
-                critical = sum(1 for p in pending if (p.get("severity") or "").lower() == "critical")
+                counts = compute_pending_counts(
+                    (normalize_update_type(p.get("type")), p.get("severity")) for p in pending
+                )
+                critical = counts["critical_pending"]
                 db.query(HostPatch).filter(HostPatch.host_id == host_id_val).delete()
                 for p in hotfixes:
                     db.add(HostPatch(host_id=host_id_val, kb=p.get("kb"), description=p.get("description"), installed_on=p.get("installed_on"), updated_at=now))
                 db.query(HostPendingUpdate).filter(HostPendingUpdate.host_id == host_id_val).delete()
                 for p in pending:
-                    db.add(HostPendingUpdate(host_id=host_id_val, kb=p.get("kb"), title=p.get("title"), severity=p.get("severity"), reboot_required=bool(p.get("reboot")), updated_at=now))
+                    db.add(HostPendingUpdate(
+                        host_id=host_id_val, kb=p.get("kb"), title=p.get("title"),
+                        severity=p.get("severity"), reboot_required=bool(p.get("reboot")),
+                        update_type=normalize_update_type(p.get("type")), updated_at=now,
+                    ))
                 existing_ps = db.query(HostPatchStatus).filter(HostPatchStatus.host_id == host_id_val).first()
                 ps_values = {
                     "os_edition": st.get("os_edition"), "display_version": st.get("display_version"),
                     "build": st.get("build"), "wu_last_success": st.get("wu_last_success"),
-                    "pending_count": len(pending), "critical_pending": critical,
+                    "pending_count": counts["pending_count"],
+                    "driver_pending_count": counts["driver_pending_count"],
+                    "critical_pending": critical,
                     "last_error": st.get("last_error"), "last_scan": now, "updated_at": now,
                 }
                 if existing_ps:
@@ -1036,6 +1046,39 @@ def _migrate_db():
     except Exception as e:
         print(f"[migration] Erro ao alargar drive: {e}")
 
+    # Issue #1 — tipo do update pendente (IUpdate.Type) + contagem separada de
+    # drivers. Colunas aditivas, nula/com default: registros antigos ficam com
+    # tipo desconhecido (NULL) e nunca são apagados. Idempotente.
+    try:
+        inspector = sqlalchemy.inspect(engine)
+        tables = set(inspector.get_table_names())
+        if 'host_pending_updates' in tables:
+            pending_cols = {col['name'] for col in inspector.get_columns('host_pending_updates')}
+            if 'update_type' not in pending_cols:
+                conn = engine.connect()
+                try:
+                    conn.execute(sqlalchemy.text(
+                        "ALTER TABLE host_pending_updates ADD COLUMN update_type SMALLINT DEFAULT NULL"
+                    ))
+                    conn.commit()
+                    print("[migration] Adicionado update_type na tabela host_pending_updates")
+                finally:
+                    conn.close()
+        if 'host_patch_status' in tables:
+            status_cols = {col['name'] for col in inspector.get_columns('host_patch_status')}
+            if 'driver_pending_count' not in status_cols:
+                conn = engine.connect()
+                try:
+                    conn.execute(sqlalchemy.text(
+                        "ALTER TABLE host_patch_status ADD COLUMN driver_pending_count INT DEFAULT 0"
+                    ))
+                    conn.commit()
+                    print("[migration] Adicionado driver_pending_count na tabela host_patch_status")
+                finally:
+                    conn.close()
+    except Exception as e:
+        print(f"[migration] Erro ao migrar patches (issue #1): {e}")
+
     # Cria tabela host_distro se não existir
     try:
         tables = sqlalchemy.inspect(engine).get_table_names()
@@ -1070,6 +1113,10 @@ def _seed_admin():
         sched_interval = db.query(Setting).filter(Setting.key == "interval_hours", Setting.category == "schedule").first()
         if not sched_interval:
             db.add(Setting(key="interval_hours", value="6", category="schedule"))
+        # Issue #1: por padrão o painel conta só software (drivers ficam como detalhe)
+        ignore_drivers = db.query(Setting).filter(Setting.key == "ignore_drivers").first()
+        if not ignore_drivers:
+            db.add(Setting(key="ignore_drivers", value="true", category="patches"))
         db.commit()
     finally:
         db.close()

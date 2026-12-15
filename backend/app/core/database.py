@@ -1,5 +1,5 @@
 from datetime import datetime
-from sqlalchemy import create_engine, Column, Integer, String, DateTime, Boolean, Enum, Float, Text
+from sqlalchemy import create_engine, Column, Integer, SmallInteger, String, DateTime, Boolean, Enum, Float, Text
 from sqlalchemy.orm import declarative_base, sessionmaker
 
 from app.core.config import settings
@@ -241,6 +241,9 @@ class HostPendingUpdate(Base):
     title = Column(String(500), nullable=True)
     severity = Column(String(20), nullable=True)  # Critical, Important, Moderate, Low, None
     reboot_required = Column(Boolean, default=False)
+    # IUpdate.Type: 1 = software, 2 = driver. NULL = desconhecido (registro antigo
+    # ou collector sem o campo) — nunca apagado; conta como software (issue #1).
+    update_type = Column(SmallInteger, nullable=True)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 
@@ -254,8 +257,9 @@ class HostPatchStatus(Base):
     display_version = Column(String(20), nullable=True)  # 22H2, 23H2...
     build = Column(String(30), nullable=True)  # 19045.4046
     wu_last_success = Column(String(50), nullable=True)  # último WU OK (registry)
-    pending_count = Column(Integer, default=0)
-    critical_pending = Column(Integer, default=0)
+    pending_count = Column(Integer, default=0)  # software (tipo desconhecido conta como software)
+    driver_pending_count = Column(Integer, default=0)  # drivers (IUpdate.Type = 2), issue #1
+    critical_pending = Column(Integer, default=0)  # somente software
     last_error = Column(Text, nullable=True)
     last_scan = Column(DateTime, nullable=True)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)

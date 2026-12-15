@@ -7,6 +7,9 @@ from typing import Optional
 
 from app.core.database import get_db, Setting, ApiKey
 from app.core.security import require_role, generate_api_key
+from app.core.patch_updates import (
+    SETTING_KEY_IGNORE_DRIVERS, SETTING_CATEGORY_PATCHES, parse_bool_setting,
+)
 
 router = APIRouter(prefix="/api/settings", tags=["settings"])
 
@@ -143,14 +146,32 @@ def list_settings(db: Session = Depends(get_db), _=Depends(require_role("admin")
 def save_settings(body: SettingsBatch, db: Session = Depends(get_db), _=Depends(require_role("admin"))):
     """Salva um lote de configurações (upsert)."""
     now = datetime.utcnow()
+    # Valida/normaliza antes de gravar: patches/ignore_drivers só aceita booleano
+    # reconhecido e é sempre gravado como "true"/"false" na categoria patches
+    # (mesma regra de leitura em patch_updates.parse_bool_setting).
+    prepared = []
     for item in body.settings:
-        existing = db.query(Setting).filter(Setting.key == item.key).first()
+        value = item.value
+        category = item.category
+        if item.key == SETTING_KEY_IGNORE_DRIVERS:
+            parsed = parse_bool_setting(value, default=None)
+            if parsed is None:
+                raise HTTPException(
+                    status_code=422,
+                    detail="ignore_drivers deve ser true ou false",
+                )
+            value = "true" if parsed else "false"
+            category = SETTING_CATEGORY_PATCHES
+        prepared.append((item.key, value, category))
+
+    for key, value, category in prepared:
+        existing = db.query(Setting).filter(Setting.key == key).first()
         if existing:
-            existing.value = item.value
-            existing.category = item.category
+            existing.value = value
+            existing.category = category
             existing.updated_at = now
         else:
-            db.add(Setting(key=item.key, value=item.value, category=item.category, updated_at=now))
+            db.add(Setting(key=key, value=value, category=category, updated_at=now))
     db.commit()
     return {"detail": "Configurações salvas"}
 

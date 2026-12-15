@@ -4,8 +4,10 @@ from sqlalchemy import func
 
 from app.core.database import (
     get_db, HostSoftware, HostLicense, ScanHistory, Host, HostHardware, HostNetwork,
+    HostPendingUpdate,
 )
 from app.core.security import get_current_user, get_read_principal
+from app.core.patch_updates import is_driver_update
 from app.api.hosts import _auto_legacy_check
 
 router = APIRouter(tags=["reports"])
@@ -260,7 +262,7 @@ def windows_versions(db: Session = Depends(get_db), _=Depends(get_read_principal
 
 @router.get("/api/compliance")
 def compliance(db: Session = Depends(get_db), _=Depends(get_read_principal)):
-    """Resumo de compliance de licenças."""
+    """Resumo de compliance de licenças + pendências de patch por tipo (issue #1)."""
     _auto_legacy_check(db)
 
     active_hosts = db.query(Host).filter(Host.is_legacy == False)
@@ -292,6 +294,22 @@ def compliance(db: Session = Depends(get_db), _=Depends(get_read_principal)):
         .count()
     )
 
+    # Issue #1: pendências da frota ativa separadas em software (segurança) e
+    # drivers. Dado cru preservado; tipo desconhecido (NULL) conta como software.
+    pending_security = 0
+    pending_drivers = 0
+    if active_host_ids:
+        pending_rows = (
+            db.query(HostPendingUpdate.update_type)
+            .filter(HostPendingUpdate.host_id.in_(active_host_ids))
+            .all()
+        )
+        for (update_type,) in pending_rows:
+            if is_driver_update(update_type):
+                pending_drivers += 1
+            else:
+                pending_security += 1
+
     return {
         "total_hosts": total_hosts,
         "online_hosts": online_hosts,
@@ -299,4 +317,6 @@ def compliance(db: Session = Depends(get_db), _=Depends(get_read_principal)):
         "legacy_hosts": legacy_hosts,
         "windows": {"licensed": windows_licensed, "unlicensed": windows_unlicensed},
         "office": {"licensed": office_licensed, "unlicensed": office_unlicensed},
+        "pending_security": pending_security,
+        "pending_drivers": pending_drivers,
     }

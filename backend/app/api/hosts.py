@@ -202,11 +202,10 @@ def checkin(body: CheckinPayload, db: Session = Depends(get_db)):
 
     # Patches — status geral (1 linha por host)
     if body.patch_status is not None:
+        from app.core.patch_updates import normalize_update_type, compute_pending_counts
         ps_data = body.patch_status or {}
-        pending_count = len(body.pending_updates) if body.pending_updates else 0
-        critical = sum(
-            1 for p in (body.pending_updates or [])
-            if (p.severity or "").lower() == "critical"
+        counts = compute_pending_counts(
+            (normalize_update_type(p.type), p.severity) for p in (body.pending_updates or [])
         )
         existing_ps = db.query(HostPatchStatus).filter(HostPatchStatus.host_id == host_id).first()
         ps_values = {
@@ -214,8 +213,9 @@ def checkin(body: CheckinPayload, db: Session = Depends(get_db)):
             "display_version": ps_data.get("display_version"),
             "build": ps_data.get("build"),
             "wu_last_success": ps_data.get("wu_last_success"),
-            "pending_count": pending_count,
-            "critical_pending": critical,
+            "pending_count": counts["pending_count"],
+            "driver_pending_count": counts["driver_pending_count"],
+            "critical_pending": counts["critical_pending"],
             "last_error": ps_data.get("last_error"),
             "last_scan": now,
             "updated_at": now,
@@ -240,6 +240,7 @@ def checkin(body: CheckinPayload, db: Session = Depends(get_db)):
 
     # Updates pendentes (apaga e recria)
     if body.pending_updates is not None:
+        from app.core.patch_updates import normalize_update_type
         db.query(HostPendingUpdate).filter(HostPendingUpdate.host_id == host_id).delete()
         for p in body.pending_updates:
             db.add(HostPendingUpdate(
@@ -248,6 +249,7 @@ def checkin(body: CheckinPayload, db: Session = Depends(get_db)):
                 title=p.title,
                 severity=p.severity,
                 reboot_required=p.reboot or False,
+                update_type=normalize_update_type(p.type),
                 updated_at=now,
             ))
 
@@ -1085,15 +1087,23 @@ def action_install_updates_stream(host_id: int, reboot: bool = False, db: Sessio
                 pending = scan.get("pending", [])
                 status = scan.get("status", {})
                 now = datetime.utcnow()
+                from app.core.patch_updates import normalize_update_type, compute_pending_counts
+                counts = compute_pending_counts(
+                    (normalize_update_type(p.get("type")), p.get("severity")) for p in pending
+                )
                 db.query(HostPendingUpdate).filter(HostPendingUpdate.host_id == host_id).delete()
                 for p in pending:
-                    db.add(HostPendingUpdate(host_id=host_id, kb=p.get("kb"), title=p.get("title"), severity=p.get("severity"), reboot_required=bool(p.get("reboot")), updated_at=now))
-                critical = sum(1 for p in pending if (p.get("severity") or "").lower() == "critical")
+                    db.add(HostPendingUpdate(
+                        host_id=host_id, kb=p.get("kb"), title=p.get("title"),
+                        severity=p.get("severity"), reboot_required=bool(p.get("reboot")),
+                        update_type=normalize_update_type(p.get("type")), updated_at=now,
+                    ))
                 existing_ps = db.query(HostPatchStatus).filter(HostPatchStatus.host_id == host_id).first()
                 ps_values = {
                     "wu_last_success": status.get("wu_last_success"),
-                    "pending_count": len(pending),
-                    "critical_pending": critical,
+                    "pending_count": counts["pending_count"],
+                    "driver_pending_count": counts["driver_pending_count"],
+                    "critical_pending": counts["critical_pending"],
                     "last_scan": now,
                     "updated_at": now,
                 }
@@ -1166,18 +1176,28 @@ def action_scan_updates_stream(host_id: int, db: Session = Depends(get_db), _=De
         for p in hotfixes:
             db.add(HostPatch(host_id=host_id, kb=p.get("kb"), description=p.get("description"), installed_on=p.get("installed_on"), updated_at=now))
 
+        from app.core.patch_updates import normalize_update_type, compute_pending_counts
+        counts = compute_pending_counts(
+            (normalize_update_type(p.get("type")), p.get("severity")) for p in pending
+        )
+        critical = counts["critical_pending"]
+
         db.query(HostPendingUpdate).filter(HostPendingUpdate.host_id == host_id).delete()
         for p in pending:
-            db.add(HostPendingUpdate(host_id=host_id, kb=p.get("kb"), title=p.get("title"), severity=p.get("severity"), reboot_required=bool(p.get("reboot")), updated_at=now))
+            db.add(HostPendingUpdate(
+                host_id=host_id, kb=p.get("kb"), title=p.get("title"),
+                severity=p.get("severity"), reboot_required=bool(p.get("reboot")),
+                update_type=normalize_update_type(p.get("type")), updated_at=now,
+            ))
 
-        critical = sum(1 for p in pending if (p.get("severity") or "").lower() == "critical")
         existing_ps = db.query(HostPatchStatus).filter(HostPatchStatus.host_id == host_id).first()
         ps_values = {
             "os_edition": status.get("os_edition"),
             "display_version": status.get("display_version"),
             "build": status.get("build"),
             "wu_last_success": status.get("wu_last_success"),
-            "pending_count": len(pending),
+            "pending_count": counts["pending_count"],
+            "driver_pending_count": counts["driver_pending_count"],
             "critical_pending": critical,
             "last_error": status.get("last_error"),
             "last_scan": now,
@@ -1626,6 +1646,15 @@ def get_host(host_id: int, db: Session = Depends(get_db), _=Depends(get_read_pri
     pending_updates = db.query(HostPendingUpdate).filter(HostPendingUpdate.host_id == host_id).all()
     patch_status = db.query(HostPatchStatus).filter(HostPatchStatus.host_id == host_id).first()
 
+    # Issue #1: cada pendente vai com o tipo (update_type/is_driver) e o KPI
+    # separa software de drivers conforme a configuração ignore_drivers.
+    from app.core.patch_updates import is_driver_update, compute_pending_counts, build_pending_kpi, ignore_drivers_enabled
+    counts = compute_pending_counts((p.update_type, p.severity) for p in pending_updates)
+    patch_kpi = build_pending_kpi(
+        counts["pending_count"], counts["driver_pending_count"], counts["critical_pending"],
+        ignore_drivers_enabled(db),
+    )
+
     return {
         "host": HostResponse.model_validate(host),
         "hardware": hardware,
@@ -1637,6 +1666,20 @@ def get_host(host_id: int, db: Session = Depends(get_db), _=Depends(get_read_pri
         "distro": distro,
         "scans": scans,
         "patches": patches,
-        "pending_updates": pending_updates,
+        "pending_updates": [
+            {
+                "id": p.id,
+                "host_id": p.host_id,
+                "kb": p.kb,
+                "title": p.title,
+                "severity": p.severity,
+                "reboot_required": p.reboot_required,
+                "update_type": p.update_type,
+                "is_driver": is_driver_update(p.update_type),
+                "updated_at": p.updated_at.isoformat() if p.updated_at else None,
+            }
+            for p in pending_updates
+        ],
         "patch_status": patch_status,
+        "patch_kpi": patch_kpi,
     }

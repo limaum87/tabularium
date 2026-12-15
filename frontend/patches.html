@@ -25,6 +25,7 @@
         }
         .stat-card .stat-value { font-size: 30px; font-weight: 700; font-family: var(--font-mono); }
         .stat-card .stat-label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.1em; color: var(--text-muted); }
+        .stat-card .stat-sub { font-size: 11px; color: var(--text-muted); font-family: var(--font-mono); }
         .scan-btn {
             background: none;
             border: 1px solid var(--accent);
@@ -106,6 +107,16 @@
 
         const mainContent = document.querySelector('.main-content');
 
+        // Tudo que vem da máquina (hostname, título de update, KB) é dado não confiável.
+        function esc(s) {
+            return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+        }
+
+        function hostById(hostId) {
+            const d = window._overviewData;
+            return d && d.hosts ? d.hosts.find(x => x.host_id === hostId) : null;
+        }
+
         async function loadOverview() {
             mainContent.innerHTML = `<div style="padding:60px;text-align:center;color:var(--text-muted);font-family:var(--font-mono);">Carregando...</div>`;
             const res = await apiFetch('/api/vulnerabilities/overview');
@@ -120,7 +131,8 @@
                 { label: 'Score Médio', value: s.avg_score ?? '—', color: s.avg_score >= 90 ? 'var(--success)' : s.avg_score >= 60 ? 'var(--warning)' : 'var(--danger)' },
                 { label: 'Em Conformidade', value: s.compliant, color: 'var(--success)' },
                 { label: 'Desatualizados', value: s.outdated, color: 'var(--warning)' },
-                { label: 'Updates Pendentes', value: s.total_pending, color: 'var(--warning)' },
+                { label: 'Updates Pendentes', value: s.total_pending, color: 'var(--warning)',
+                  sub: s.total_drivers > 0 ? (s.ignore_drivers ? `+${s.total_drivers} drivers` : `sendo ${s.total_drivers} drivers`) : '' },
                 { label: 'Críticos Pendentes', value: s.total_critical, color: 'var(--danger)' },
                 { label: 'Hosts Alto Risco', value: s.high_risk_hosts, color: 'var(--danger)' },
                 { label: 'CVEs Expostas', value: s.total_exposed_cves, color: 'var(--danger)' },
@@ -143,6 +155,7 @@
                         <div class="stat-card">
                             <span class="stat-value" style="color:${c.color};">${c.value}</span>
                             <span class="stat-label">${c.label}</span>
+                            ${c.sub ? `<span class="stat-sub">${esc(c.sub)}</span>` : ''}
                         </div>`).join('')}
                 </div>
 
@@ -163,10 +176,14 @@
                                     const pct = h.score === null ? 0 : h.score;
                                     const riskColor = h.risk_score === null ? 'var(--text-muted)' : h.risk_score >= 7 ? 'var(--danger)' : h.risk_score >= 4 ? 'var(--warning)' : 'var(--success)';
                                     const riskLabel = h.risk_score === null ? '—' : h.risk_score >= 7 ? 'ALTO' : h.risk_score >= 4 ? 'MÉDIO' : h.risk_score > 0 ? 'BAIXO' : 'OK';
+                                    // Issue #1: software é o número principal; drivers ficam como detalhe
+                                    const driverDetail = h.pending_drivers > 0
+                                        ? `<div style="font-size:10px;color:var(--text-muted);font-family:var(--font-mono);">+${Number(h.pending_drivers) || 0} drivers</div>`
+                                        : '';
                                     return `<tr>
-                                        <td class="mono"><a href="/host-detail.html?id=${h.host_id}" style="color:var(--accent);text-decoration:none;">${h.hostname}</a></td>
-                                        <td style="font-size:12px;">${h.os_edition ? h.os_edition.replace('Microsoft Windows ', '') : '—'}</td>
-                                        <td class="mono" style="font-size:12px;">${h.display_version || '—'} ${h.build || ''}</td>
+                                        <td class="mono"><a href="/host-detail.html?id=${Number(h.host_id)}" style="color:var(--accent);text-decoration:none;">${esc(h.hostname)}</a></td>
+                                        <td style="font-size:12px;">${esc(h.os_edition ? h.os_edition.replace('Microsoft Windows ', '') : '—')}</td>
+                                        <td class="mono" style="font-size:12px;">${esc(h.display_version || '—')} ${esc(h.build || '')}</td>
                                         <td>
                                             <div style="display:flex;align-items:center;gap:10px;">
                                                 <div class="score-bar" style="flex:1;max-width:110px;">
@@ -175,15 +192,15 @@
                                                 <span class="mono" style="font-size:12px;color:${scoreColor};min-width:34px;">${h.score ?? '—'}</span>
                                             </div>
                                         </td>
-                                        <td class="mono">${h.pending_count}</td>
+                                        <td class="mono">${Number(h.pending_software) || 0}${driverDetail}</td>
                                         <td class="mono" style="color:${h.critical_pending > 0 ? 'var(--danger)' : 'inherit'};">${h.critical_pending || '—'}</td>
                                         <td class="mono" style="color:${h.cve_count > 0 ? 'var(--danger)' : 'inherit'};">${h.cve_count || '—'}</td>
                                         <td><span class="badge-status" style="color:${riskColor};border-color:${riskColor};">${riskLabel}${h.risk_score !== null ? ` ${h.risk_score}` : ''}</span></td>
                                         <td>${h.reboot_required ? '<span class="badge-status badge-warning">Sim</span>' : '—'}</td>
                                         <td class="mono" style="font-size:11px;">${h.last_scan ? new Date(h.last_scan).toLocaleString('pt-BR') : 'Nunca'}</td>
                                         <td style="white-space:nowrap;">
-                                            <button class="scan-btn" onclick="scanHost(${h.host_id}, '${h.hostname}', this)">🩹 Scan</button>
-                                            <button class="scan-btn" style="border-color:var(--warning);color:var(--warning);margin-left:6px;" onclick="updateHost(${h.host_id}, '${h.hostname}', ${h.pending_count}, ${h.reboot_required ? 'true' : 'false'}, this)">⬆ Update</button>
+                                            <button class="scan-btn" onclick="scanHost(${Number(h.host_id)}, this)">🩹 Scan</button>
+                                            <button class="scan-btn" style="border-color:var(--warning);color:var(--warning);margin-left:6px;" onclick="updateHost(${Number(h.host_id)}, this)">⬆ Update</button>
                                         </td>
                                     </tr>`;
                                 }).join('') : '<tr><td colspan="11" style="text-align:center;padding:30px;color:var(--text-muted);">Nenhum host ativo</td></tr>'}
@@ -196,7 +213,7 @@
             window._overviewData = data;
         }
 
-        async function scanHost(hostId, hostname, btn) {
+        async function scanHost(hostId, btn) {
             btn.disabled = true;
             btn.textContent = '⏳ ...';
             try {
@@ -249,9 +266,9 @@
             return new Promise(resolve => {
                 openModal(`
                     <h3>⬆ Instalar updates</h3>
-                    <div class="modal-sub">${hostname}</div>
+                    <div class="modal-sub">${esc(hostname)}</div>
                     <p class="modal-confirm-text">
-                        Instalar <b>${pendingCount} update(s) pendente(s)</b> nesta máquina via Windows Update?<br><br>
+                        Instalar <b>${Number(pendingCount) || 0} update(s) pendente(s)</b> nesta máquina via Windows Update?<br><br>
                         ⏱ Pode demorar muito (download + instalação).${rebootWarn ? '<br>⚠ Este host já indica <b>reboot pendente</b>.' : ''}
                     </p>
                     <div class="modal-actions">
@@ -268,25 +285,30 @@
             const icon = ok ? '✅' : '❌';
             const title = ok ? 'Update concluído' : 'Update com problema';
             const color = ok ? 'var(--success)' : 'var(--danger)';
-            const row = (k, v, vc) => `<div class="row"><span>${k}</span><span class="mono" style="${vc ? `color:${vc};` : ''}">${v}</span></div>`;
+            const row = (k, v, vc) => `<div class="row"><span>${esc(k)}</span><span class="mono" style="${vc ? `color:${vc};` : ''}">${esc(v)}</span></div>`;
             const rows = [
                 row('Updates encontrados', r.found ?? '—'),
                 r.download != null ? row('Download', r.downloadLabel, r.download === 2 ? 'var(--success)' : 'var(--warning)') : '',
                 row('Instalação', r.installLabel, ok ? 'var(--success)' : 'var(--danger)'),
                 r.pendingAfter != null ? row('Ainda pendentes', r.pendingAfter, r.pendingAfter === 0 ? 'var(--success)' : 'var(--warning)') : '',
                 r.rebootRequired ? row('Reboot', 'Necessário ⚠', 'var(--warning)') : '',
-                r.error ? row('Erro', r.error.slice(0, 60), 'var(--danger)') : '',
+                r.error ? row('Erro', String(r.error).slice(0, 60), 'var(--danger)') : '',
             ].join('');
             openModal(`
                 <h3 style="color:${color};">${icon} ${title}</h3>
-                <div class="modal-sub">${hostname}</div>
+                <div class="modal-sub">${esc(hostname)}</div>
                 <div class="modal-result">${rows}</div>
                 <div class="modal-actions">
                     <button class="modal-btn primary" onclick="closeModal()">Fechar</button>
                 </div>`);
         }
 
-        async function updateHost(hostId, hostname, pendingCount, rebootWarn, btn) {
+        async function updateHost(hostId, btn) {
+            const h = hostById(hostId) || {};
+            const hostname = h.hostname || `#${hostId}`;
+            // Instalação age sobre tudo que o WU lista (software + drivers)
+            const pendingCount = (Number(h.pending_software) || 0) + (Number(h.pending_drivers) || 0);
+            const rebootWarn = !!h.reboot_required;
             const go = await confirmUpdateModal(hostname, pendingCount, rebootWarn);
             if (!go) return;
             btn.disabled = true;
@@ -303,7 +325,7 @@
                     btn.disabled = false;
                     btn.classList.add('btn-success');
                     btn.textContent = '▶ Em execução';
-                    toast(`Instalação iniciada em <b>${hostname}</b>`, d.task_id);
+                    toast(`Instalação iniciada em <b>${esc(hostname)}</b>`, d.task_id);
                 } else {
                     const err = await res.json().catch(() => ({}));
                     btn.disabled = false;
@@ -311,8 +333,8 @@
                     btn.textContent = '✗ Falhou';
                     openModal(`
                         <h3 style="color:var(--danger);">❌ Não foi possível iniciar</h3>
-                        <div class="modal-sub">${hostname}</div>
-                        <div class="modal-result">${err.detail || `Erro HTTP ${res.status}`}</div>
+                        <div class="modal-sub">${esc(hostname)}</div>
+                        <div class="modal-result">${esc(err.detail || `Erro HTTP ${res.status}`)}</div>
                         <div class="modal-actions"><button class="modal-btn primary" onclick="closeModal()">Fechar</button></div>`);
                 }
             } catch (err) {
@@ -321,8 +343,8 @@
                 btn.textContent = '✗ Falhou';
                 openModal(`
                     <h3 style="color:var(--danger);">❌ Erro de rede</h3>
-                    <div class="modal-sub">${hostname}</div>
-                    <div class="modal-result">${err.message}</div>
+                    <div class="modal-sub">${esc(hostname)}</div>
+                    <div class="modal-result">${esc(err.message)}</div>
                     <div class="modal-actions"><button class="modal-btn primary" onclick="closeModal()">Fechar</button></div>`);
             }
         }

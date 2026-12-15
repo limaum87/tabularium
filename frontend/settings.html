@@ -20,6 +20,18 @@
 
         const mainContent = document.querySelector('.main-content');
 
+        // Mesma regra de backend/app/core/patch_updates.py (parse_bool_setting):
+        // true/1/yes/on/sim e false/0/no/off/nao/não (case-insensitive);
+        // ausente ou valor desconhecido = fallback.
+        function parseBoolSetting(v, fallback = true) {
+            if (v === undefined || v === null) return fallback;
+            if (typeof v === 'boolean') return v;
+            const s = String(v).trim().toLowerCase();
+            if (['true', '1', 'yes', 'on', 'sim'].includes(s)) return true;
+            if (['false', '0', 'no', 'off', 'nao', 'não'].includes(s)) return false;
+            return fallback;
+        }
+
         async function loadSettings() {
             mainContent.innerHTML = `
             <div class="page-header">
@@ -260,6 +272,29 @@
                     </div>
                 </div>
 
+                <!-- Patches (issue #1) -->
+                <div class="panel animate-in animate-in-delay-2" style="margin-bottom:20px;">
+                    <div class="panel-header">
+                        <span class="panel-title">🩹 Patches (Windows Update)</span>
+                        <button class="btn-primary-accent" onclick="savePatches()" id="btn-patches-save" style="padding:8px 18px;font-size:12px;">Salvar</button>
+                    </div>
+                    <div class="panel-body" style="padding:24px;">
+                        <div id="patches-alert"></div>
+                        <p style="font-size:12px;color:var(--text-muted);margin-bottom:16px;">
+                            Controla como as pendências do Windows Update são contabilizadas no painel de patches. Os dados crus (incluindo drivers) continuam gravados e visíveis no detalhe do host.
+                        </p>
+                        <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px;">
+                            <div>
+                                <label class="form-label-dark">Ignorar drivers na contagem de pendências</label>
+                                <select class="form-control-dark" id="patches-ignore-drivers">
+                                    <option value="true">Sim — contar só software/segurança (padrão)</option>
+                                    <option value="false">Não — contar software + drivers</option>
+                                </select>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
                 <!-- API Keys -->
                 <div class="panel animate-in animate-in-delay-2" style="margin-bottom:20px;">
                     <div class="panel-header">
@@ -325,6 +360,12 @@
                     if (data.ssh.private_key) document.getElementById('ssh-private-key').value = data.ssh.private_key;
                     if (data.ssh.key_passphrase) document.getElementById('ssh-key-passphrase').value = data.ssh.key_passphrase;
                 }
+
+                // Patches (issue #1) — ignore_drivers default é true quando ausente;
+                // mesma regra de normalização do backend (parseBoolSetting)
+                const ignoreDrivers = parseBoolSetting(data.patches ? data.patches.ignore_drivers : undefined, true);
+                const ignoreSel = document.getElementById('patches-ignore-drivers');
+                if (ignoreSel) ignoreSel.value = ignoreDrivers ? 'true' : 'false';
 
                 // Network
                 if (data.network) {
@@ -617,6 +658,34 @@
                 : '✓ Coleta automática desabilitada';
             alertBox('schedule-alert', true, statusMsg);
             setTimeout(() => { document.getElementById('schedule-alert').style.display = 'none'; }, 5000);
+        }
+
+        async function savePatches() {
+            const btn = document.getElementById('btn-patches-save');
+            const ignore = document.getElementById('patches-ignore-drivers').value;
+            if (btn) { btn.disabled = true; btn.textContent = 'Salvando...'; }
+            try {
+                const res = await saveSettingsBatch([
+                    { key: 'ignore_drivers', value: ignore, category: 'patches' },
+                ]);
+                if (!res) {
+                    alertBox('patches-alert', false, '✗ Erro de conexão com a API — configuração não foi salva');
+                    return;
+                }
+                if (!res.ok) {
+                    const err = await res.json().catch(() => ({}));
+                    alertBox('patches-alert', false, `✗ Falha ao salvar (HTTP ${res.status}): ${esc(err.detail || 'erro desconhecido')}`);
+                    return;
+                }
+                alertBox('patches-alert', true, ignore === 'true'
+                    ? '✓ Drivers ignorados na contagem — o painel mostra só pendências de software'
+                    : '✓ Drivers contados junto com o software nas pendências');
+                setTimeout(() => { document.getElementById('patches-alert').style.display = 'none'; }, 5000);
+            } catch (err) {
+                alertBox('patches-alert', false, `✗ Erro ao salvar: ${esc(err.message)}`);
+            } finally {
+                if (btn) { btn.disabled = false; btn.textContent = 'Salvar'; }
+            }
         }
 
         async function saveNetwork() {

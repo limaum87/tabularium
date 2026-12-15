@@ -1,5 +1,5 @@
 from datetime import datetime
-from pydantic import BaseModel, EmailStr
+from pydantic import BaseModel, EmailStr, field_validator
 from typing import Optional
 
 
@@ -159,3 +159,18 @@ class PendingUpdatePayload(BaseModel):
     title: Optional[str] = None
     severity: Optional[str] = None
     reboot: Optional[bool] = False
+    # IUpdate.Type (1 = software, 2 = driver). Opcional: collector antigo, sem o
+    # campo, continua funcionando — o tipo fica desconhecido (NULL no banco).
+    type: Optional[int] = None
+
+    @field_validator("type", mode="before")
+    @classmethod
+    def _coerce_type(cls, v):
+        """Aceita int ou string numérica; qualquer outro valor vira None (desconhecido)."""
+        if v is None or isinstance(v, bool):
+            return None
+        try:
+            iv = int(str(v).strip())
+        except (TypeError, ValueError):
+            return None
+        return iv if 0 <= iv <= 32767 else None

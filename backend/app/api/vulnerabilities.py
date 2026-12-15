@@ -10,6 +10,9 @@ from app.core.database import (
     HostDistro, Cve, KbCve, Setting,
 )
 from app.core.security import get_current_user
+from app.core.patch_updates import (
+    is_driver_update, compute_pending_counts, build_pending_kpi, ignore_drivers_enabled,
+)
 
 router = APIRouter(prefix="/api/vulnerabilities", tags=["vulnerabilities"])
 
@@ -33,21 +36,31 @@ def patch_overview(db: Session = Depends(get_db), _=Depends(get_current_user)):
         if cve_id:
             kb_vulns.setdefault(kb.upper(), []).append((cve_id, cvss or 0))
 
-    pending_by_host = {}
+    software_by_host = {}
+    driver_by_host = {}
     critical_by_host = {}
     reboot_by_host = {}
+    ignore_drivers = ignore_drivers_enabled(db)
     for p in pending_rows:
-        pending_by_host[p.host_id] = pending_by_host.get(p.host_id, 0) + 1
-        if (p.severity or "").lower() == "critical":
-            critical_by_host[p.host_id] = critical_by_host.get(p.host_id, 0) + 1
+        if is_driver_update(p.update_type):
+            driver_by_host[p.host_id] = driver_by_host.get(p.host_id, 0) + 1
+        else:
+            software_by_host[p.host_id] = software_by_host.get(p.host_id, 0) + 1
+            if (p.severity or "").lower() == "critical":
+                critical_by_host[p.host_id] = critical_by_host.get(p.host_id, 0) + 1
         if p.reboot_required:
             reboot_by_host[p.host_id] = True
 
     hosts_out = []
     for h in hosts:
         st = statuses.get(h.id)
-        pending = pending_by_host.get(h.id, 0)
+        software = software_by_host.get(h.id, 0)
+        drivers = driver_by_host.get(h.id, 0)
         critical = critical_by_host.get(h.id, 0)
+        # KPI efetivo: com ignore_drivers=true (default) conta só software;
+        # com false conta tudo, como antes da issue #1.
+        kpi = build_pending_kpi(software, drivers, critical, ignore_drivers)
+        pending = kpi["pending_count"]
 
         # Exposição a CVEs: KBs pendentes × mapeamento MSRC
         cve_ids = set()
@@ -80,6 +93,8 @@ def patch_overview(db: Session = Depends(get_db), _=Depends(get_current_user)):
             "build": st.build if st else None,
             "wu_last_success": st.wu_last_success if st else None,
             "pending_count": pending,
+            "pending_software": kpi["pending_software"],
+            "pending_drivers": kpi["pending_drivers"],
             "critical_pending": critical,
             "reboot_required": reboot_by_host.get(h.id, False),
             "last_scan": st.last_scan.isoformat() if st and st.last_scan else None,
@@ -90,8 +105,14 @@ def patch_overview(db: Session = Depends(get_db), _=Depends(get_current_user)):
             "risk_score": risk_score if st is not None else None,
         })
 
-    # Ordena: maior risco primeiro (sem scan no fim)
-    hosts_out.sort(key=lambda x: (x["risk_score"] is None, -(x["risk_score"] or 0)))
+    # Ordena: maior risco primeiro (sem scan no fim); empate resolvido por
+    # pendentes de software (issue #1) e depois hostname.
+    hosts_out.sort(key=lambda x: (
+        x["risk_score"] is None,
+        -(x["risk_score"] or 0),
+        -x["pending_software"],
+        x["hostname"],
+    ))
 
     scanned = sum(1 for h in hosts_out if h["last_scan"])
     return {
@@ -102,7 +123,10 @@ def patch_overview(db: Session = Depends(get_db), _=Depends(get_current_user)):
             "compliant": sum(1 for h in hosts_out if h["score"] == 100),
             "outdated": sum(1 for h in hosts_out if h["score"] is not None and h["score"] < 100),
             "total_pending": sum(h["pending_count"] for h in hosts_out),
+            "total_software": sum(h["pending_software"] for h in hosts_out),
+            "total_drivers": sum(h["pending_drivers"] for h in hosts_out),
             "total_critical": sum(h["critical_pending"] for h in hosts_out),
+            "ignore_drivers": ignore_drivers,
             "reboot_required": sum(1 for h in hosts_out if h["reboot_required"]),
             "avg_score": round(
                 sum(h["score"] for h in hosts_out if h["score"] is not None)
@@ -127,6 +151,7 @@ def report_csv(db: Session = Depends(get_db), _=Depends(get_current_user)):
     w = csv.writer(buf, delimiter=";")
     w.writerow([
         "hostname", "so", "versao", "build", "score_patch", "pendentes",
+        "pendentes_software", "pendentes_drivers",
         "criticos", "cves_expostas", "cvss_max", "risk_score", "reboot",
         "ultimo_wu_ok", "ultimo_scan",
     ])
@@ -134,7 +159,8 @@ def report_csv(db: Session = Depends(get_db), _=Depends(get_current_user)):
         w.writerow([
             h["hostname"], h["os_edition"] or "", h["display_version"] or "",
             h["build"] or "", h["score"] if h["score"] is not None else "",
-            h["pending_count"], h["critical_pending"], h["cve_count"],
+            h["pending_count"], h["pending_software"], h["pending_drivers"],
+            h["critical_pending"], h["cve_count"],
             h["max_cvss"] if h["max_cvss"] is not None else "",
             h["risk_score"] if h["risk_score"] is not None else "",
             "sim" if h["reboot_required"] else "",
@@ -160,6 +186,11 @@ def host_vulnerabilities(host_id: int, db: Session = Depends(get_db), _=Depends(
     status = db.query(HostPatchStatus).filter(HostPatchStatus.host_id == host_id).first()
     pending = db.query(HostPendingUpdate).filter(HostPendingUpdate.host_id == host_id).all()
     kbs = db.query(HostPatch).filter(HostPatch.host_id == host_id).order_by(HostPatch.installed_on.desc()).all()
+    counts = compute_pending_counts((p.update_type, p.severity) for p in pending)
+    kpi = build_pending_kpi(
+        counts["pending_count"], counts["driver_pending_count"], counts["critical_pending"],
+        ignore_drivers_enabled(db),
+    )
     return {
         "hostname": host.hostname,
         "status": {
@@ -169,9 +200,21 @@ def host_vulnerabilities(host_id: int, db: Session = Depends(get_db), _=Depends(
             "wu_last_success": status.wu_last_success if status else None,
             "last_scan": status.last_scan.isoformat() if status and status.last_scan else None,
             "last_error": status.last_error if status else None,
+            "pending_count": kpi["pending_count"],
+            "pending_software": kpi["pending_software"],
+            "pending_drivers": kpi["pending_drivers"],
+            "critical_pending": kpi["critical_pending"],
+            "ignore_drivers": kpi["ignore_drivers"],
         },
         "pending_updates": [
-            {"kb": p.kb, "title": p.title, "severity": p.severity, "reboot_required": p.reboot_required}
+            {
+                "kb": p.kb,
+                "title": p.title,
+                "severity": p.severity,
+                "reboot_required": p.reboot_required,
+                "update_type": p.update_type,
+                "is_driver": is_driver_update(p.update_type),
+            }
             for p in pending
         ],
         "installed_kbs": [
