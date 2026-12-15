@@ -61,6 +61,12 @@ class Host(Base):
     is_legacy = Column(Boolean, default=False, nullable=False, index=True)
     legacy_since = Column(DateTime, nullable=True)
     last_seen = Column(DateTime, nullable=True)
+    # IP confirmado na última coleta com identidade validada (issue #2)
+    ip_address = Column(String(45), nullable=True)
+    ip_updated_at = Column(DateTime, nullable=True)
+    # O que o DNS diz sobre o hostname (ping sweep / testar ping) — só registro, não confirma identidade
+    dns_ip = Column(String(45), nullable=True)
+    dns_checked_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 

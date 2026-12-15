@@ -225,34 +225,54 @@ def run_network_discovery(db: Session = Depends(get_db), _=Depends(require_role(
     # Verifica quais já existem no banco (por hostname ou IP)
     existing_hostnames = {h.hostname.upper() for h in db.query(Host).all()}
 
-    # Busca também IPs já conhecidos via HostNetwork
+    # Busca também IPs já conhecidos via HostNetwork (ip -> hostname dono)
     from app.core.database import HostNetwork
-    existing_ips = set()
-    net_rows = db.query(HostNetwork.ip).filter(HostNetwork.ip.isnot(None)).all()
+    existing_ips = {}
+    hosts_by_id = {h.id: h.hostname for h in db.query(Host).all()}
+    net_rows = db.query(HostNetwork.ip, HostNetwork.host_id).filter(HostNetwork.ip.isnot(None)).all()
     for r in net_rows:
-        if r.ip:
-            existing_ips.add(r.ip)
+        if r.ip and r.ip not in existing_ips:
+            existing_ips[r.ip] = hosts_by_id.get(r.host_id)
 
     result = []
+    ip_conflicts = []
     for h in found:
         hostname = h.get("hostname") or ""
         ip = h["ip"]
-        in_db = hostname.upper() in existing_hostnames or ip in existing_ips
+        hostname_in_db = hostname.upper() in existing_hostnames
+        owner = existing_ips.get(ip)
+        # Hostname novo cujo IP já está registrado em outro host: possível máquina nova
+        # no IP de um host antigo — não descarta em silêncio, sinaliza o conflito.
+        ip_conflict = (not hostname_in_db) and bool(owner)
+        if ip_conflict:
+            ip_conflicts.append({"ip": ip, "hostname": hostname, "existing_host": owner})
+        in_db = hostname_in_db
         result.append({
             "ip": ip,
             "hostname": hostname,
             "ssh_banner": h["ssh_banner"],
             "port": h["port"],
             "in_database": in_db,
+            "ip_conflict": ip_conflict,
+            "conflict_with": owner if ip_conflict else None,
             "status": "existing" if in_db else "new",
         })
 
     # Activity log
     log_activity(db,
         activity_type="discovery_run",
-        status="success",
-        message=f"Network Discovery: {len(result)} hosts com SSH ({sum(1 for h in result if h['status'] == 'new')} novos)",
-        details={"total": len(result), "new": sum(1 for h in result if h["status"] == "new"), "existing": sum(1 for h in result if h["status"] == "existing"), "subnets": subnets, "scanned": len(all_ips)},
+        status="success" if not ip_conflicts else "warning",
+        message=(f"Network Discovery: {len(result)} hosts com SSH "
+                 f"({sum(1 for h in result if h['status'] == 'new')} novos)"
+                 + (f", {len(ip_conflicts)} conflito(s) de IP com outro host" if ip_conflicts else "")),
+        details={
+            "total": len(result),
+            "new": sum(1 for h in result if h["status"] == "new"),
+            "existing": sum(1 for h in result if h["status"] == "existing"),
+            "subnets": subnets,
+            "scanned": len(all_ips),
+            "ip_conflicts": ip_conflicts,
+        },
         source="manual",
     )
     db.commit()
@@ -262,6 +282,7 @@ def run_network_discovery(db: Session = Depends(get_db), _=Depends(require_role(
         "new_count": sum(1 for h in result if h["status"] == "new"),
         "existing_count": sum(1 for h in result if h["status"] == "existing"),
         "scanned": len(all_ips),
+        "conflicts": len(ip_conflicts),
         "hosts": result,
     }
 
@@ -304,6 +325,26 @@ def import_network_hosts(body: dict, db: Session = Depends(get_db), _=Depends(re
         # Salva IP na tabela HostNetwork
         if ip:
             from app.core.database import HostNetwork
+            # IP já registrado em outro host: importa (decisão do admin) mas registra o conflito
+            other = (
+                db.query(HostNetwork, Host)
+                .join(Host, Host.id == HostNetwork.host_id)
+                .filter(HostNetwork.ip == ip, HostNetwork.host_id != host.id)
+                .first()
+            )
+            if other:
+                other_net, other_host = other
+                log_activity(db,
+                    activity_type="discovery_import",
+                    hostname=hostname,
+                    host_id=host.id,
+                    status="warning",
+                    message=(f"Network Import: IP {ip} já registrado para "
+                             f"{other_host.hostname} (hostname novo {hostname} criado no mesmo IP — "
+                             f"possível máquina nova no IP de um host antigo)"),
+                    details={"ip": ip, "existing_host": other_host.hostname, "new_hostname": hostname},
+                    source="manual",
+                )
             net = HostNetwork(host_id=host.id, ip=ip, updated_at=now)
             db.add(net)
 

@@ -717,6 +717,7 @@ def _collect_stream_winrm(host_id: int, host, db: Session):
         _ps_hardware, _ps_disks, _ps_network,
         _ps_windows_license, _ps_office_license, _ps_software,
         _ps_anydesk, _ps_ultravnc,
+        is_ip_address, resolve_ip, require_host_identity, HostIdentityError,
     )
 
     cfg = _get_settings(db)
@@ -731,6 +732,18 @@ def _collect_stream_winrm(host_id: int, host, db: Session):
     def event_stream():
         yield sse({"type": "start", "hostname": host.hostname})
 
+        # Host cadastrado só por IP: identidade não confirmável — nem conecta
+        if is_ip_address(host.hostname):
+            msg = f"{host.hostname} — host cadastrado só por IP; identidade não confirmável. Coleta bloqueada."
+            log_activity(db, activity_type="manual_collect", hostname=host.hostname, host_id=host_id_val,
+                         status="error", message=f"Coleta manual: {msg}",
+                         details={"requested": host.hostname, "reason": "hostname_is_ip"},
+                         source="manual")
+            db.commit()
+            yield sse({"type": "error", "step": "connect", "message": msg})
+            yield sse({"type": "done", "success": False, "message": "Coleta bloqueada: identidade não confirmável"})
+            return
+
         # Conecta WinRM
         target = _make_fqdn(host.hostname, cfg.get("search", ""))
         try:
@@ -740,7 +753,18 @@ def _collect_stream_winrm(host_id: int, host, db: Session):
             result = session.run_ps("Write-Output 'OK'")
             if result.status_code != 0:
                 raise RuntimeError("WinRM não respondeu ao teste")
+            # Identidade: mesma sessão, antes de qualquer coleta
+            require_host_identity(session, host.hostname, target)
             yield sse({"type": "step_ok", "step": "connect", "message": f"Conectado em {target}"})
+        except HostIdentityError as e:
+            log_activity(db, activity_type="manual_collect", hostname=host.hostname, host_id=host_id_val,
+                         status="error", message=f"Coleta manual: {str(e)}",
+                         details={"requested": host.hostname, "reason": "identity_not_confirmed"},
+                         source="manual")
+            db.commit()
+            yield sse({"type": "error", "step": "connect", "message": f"Identidade não confirmada: {str(e)}"})
+            yield sse({"type": "done", "success": False, "message": "Coleta abortada: identidade não confirmada"})
+            return
         except Exception as e:
             yield sse({"type": "error", "step": "connect", "message": f"Falha na conexão: {str(e)[:200]}"})
             yield sse({"type": "done", "success": False, "message": "Falha na conexão"})
@@ -755,6 +779,11 @@ def _collect_stream_winrm(host_id: int, host, db: Session):
         if host_obj.is_legacy:
             host_obj.is_legacy = False
             host_obj.legacy_since = None
+        # Identidade confirmada — grava o IP efetivamente usado na conexão
+        confirmed_ip = resolve_ip(target)
+        if confirmed_ip:
+            host_obj.ip_address = confirmed_ip
+            host_obj.ip_updated_at = datetime.utcnow()
         db.commit()
 
         now = datetime.utcnow()
@@ -1221,6 +1250,11 @@ def action_ping(host_id: int, db: Session = Depends(get_db), _=Depends(get_curre
         debug.append(f"DNS falhou para '{hostname}': {e}")
     except Exception as e:
         debug.append(f"DNS erro: {e}")
+
+    # Registra o que o DNS diz (só comparação/divergência — não regrava o IP do host;
+    # resolução de DNS não confirma identidade)
+    host.dns_ip = resolved_ip
+    host.dns_checked_at = datetime.utcnow()
 
     # 3. Executa ping
     try:
