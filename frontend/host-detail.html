@@ -143,25 +143,29 @@
             const soIcon = soType === 'linux' ? '🐧' : soType === 'windows' ? '🪟' : '❓';
             const soLabel = soType === 'linux' ? 'Linux' : soType === 'windows' ? 'Windows' : 'Desconhecido';
 
-            // IP confirmado na coleta vs o que o DNS diz hoje (issue #2)
-            const ipDivergent = h.ip_address && h.dns_ip && h.ip_address !== h.dns_ip;
+            // IP vs o que o DNS diz hoje (issue #2).
+            // ip_address = confirmado na coleta; network_ip = IP anterior em HostNetwork (não confirmado).
+            const currentIp = h.ip_address || h.network_ip;
+            const ipUnconfirmed = !h.ip_address && !!h.network_ip;
+            const ipDivergent = currentIp && h.dns_ip && currentIp !== h.dns_ip;
             const infoCell = 'width:240px;color:var(--text-muted);font-size:12px;text-transform:uppercase;letter-spacing:0.08em;';
             const ipPanel = `
                 <div class="panel animate-in" style="margin-bottom:20px;${ipDivergent ? 'border-left:3px solid var(--warning);' : ''}">
                     <div class="panel-header">
                         <span class="panel-title">🌐 IP & Identidade</span>
-                        ${ipDivergent ? '<span class="badge-status badge-warning">⚠ IP gravado difere do DNS</span>' : ''}
+                        ${ipDivergent ? `<span class="badge-status badge-warning">⚠ IP ${ipUnconfirmed ? 'registrado (não confirmado)' : 'gravado'} difere do DNS</span>` : ''}
                     </div>
                     <div class="panel-body">
                         <table class="data-table">
                             <tbody>
                                 <tr><td style="${infoCell}">IP atual (confirmado na coleta)</td><td class="mono">${esc(h.ip_address || '—')}</td></tr>
+                                ${ipUnconfirmed ? `<tr><td style="color:var(--text-muted);font-size:12px;text-transform:uppercase;letter-spacing:0.08em;">IP registrado (não confirmado)</td><td class="mono">${esc(h.network_ip)}</td></tr>` : ''}
                                 <tr><td style="color:var(--text-muted);font-size:12px;text-transform:uppercase;letter-spacing:0.08em;">IP atualizado em</td><td class="mono">${h.ip_updated_at ? new Date(h.ip_updated_at).toLocaleString('pt-BR') : '—'}</td></tr>
                                 <tr><td style="color:var(--text-muted);font-size:12px;text-transform:uppercase;letter-spacing:0.08em;">IP segundo o DNS</td><td class="mono">${esc(h.dns_ip || '—')}</td></tr>
                                 <tr><td style="color:var(--text-muted);font-size:12px;text-transform:uppercase;letter-spacing:0.08em;">DNS verificado em</td><td class="mono">${h.dns_checked_at ? new Date(h.dns_checked_at).toLocaleString('pt-BR') : '—'}</td></tr>
                             </tbody>
                         </table>
-                        ${ipDivergent ? `<div style="margin-top:10px;font-size:11px;color:var(--warning);font-family:var(--font-mono);">⚠ O IP gravado (${esc(h.ip_address)}) difere do IP que o DNS aponta hoje (${esc(h.dns_ip)}). Pode ser registro DNS desatualizado ou troca de IP recente — rode uma coleta para validar a identidade da máquina.</div>` : ''}
+                        ${ipDivergent ? `<div style="margin-top:10px;font-size:11px;color:var(--warning);font-family:var(--font-mono);">⚠ ${ipUnconfirmed ? 'O IP registrado' : 'O IP gravado'} (${esc(currentIp)}) difere do IP que o DNS aponta hoje (${esc(h.dns_ip)}). Pode ser registro DNS desatualizado ou troca de IP recente — rode uma coleta para validar a identidade da máquina.</div>` : ''}
                     </div>
                 </div>`;
 
@@ -442,7 +446,7 @@
             function addLine(cls, msg) {
                 const line = document.createElement('div');
                 line.className = `console-line ${cls}`;
-                line.innerHTML = `<span class="timestamp">[${ts()}]</span>${msg}`;
+                line.innerHTML = `<span class="timestamp">[${ts()}]</span>${esc(msg)}`;
                 output.appendChild(line);
                 output.scrollTop = output.scrollHeight;
             }
@@ -594,7 +598,7 @@
             function addLine(cls, msg) {
                 const line = document.createElement('div');
                 line.className = `console-line ${cls}`;
-                line.innerHTML = `<span class="timestamp">[${ts()}]</span>${msg}`;
+                line.innerHTML = `<span class="timestamp">[${ts()}]</span>${esc(msg)}`;
                 output.appendChild(line);
                 output.scrollTop = output.scrollHeight;
             }

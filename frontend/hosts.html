@@ -384,9 +384,12 @@
                     const soLabel = h.so_type === 'linux' ? 'Linux' : h.so_type === 'windows' ? 'Windows' : '?';
                     const dt = h.last_seen ? new Date(h.last_seen).toLocaleString('pt-BR') : '—';
                     const risk = riskByHost[h.id];
-                    // IP gravado diverge do que o DNS aponta hoje (issue #2)
-                    const ipWarn = (h.ip_address && h.dns_ip && h.ip_address !== h.dns_ip)
-                        ? `<span class="badge-status badge-warning" style="margin-left:8px;" title="IP gravado ${esc(h.ip_address)} difere do DNS atual (${esc(h.dns_ip)})">⚠ IP divergente</span>`
+                    // IP diverge do que o DNS aponta hoje (issue #2).
+                    // ip_address = confirmado na coleta; network_ip = IP anterior em HostNetwork (não confirmado).
+                    const currentIp = h.ip_address || h.network_ip;
+                    const ipUnconfirmed = !h.ip_address && !!h.network_ip;
+                    const ipWarn = (currentIp && h.dns_ip && currentIp !== h.dns_ip)
+                        ? `<span class="badge-status badge-warning" style="margin-left:8px;" title="${ipUnconfirmed ? 'IP registrado' : 'IP gravado'} ${esc(currentIp)} (${ipUnconfirmed ? 'não confirmado' : 'confirmado na coleta'}) difere do DNS atual (${esc(h.dns_ip)})">⚠ IP divergente</span>`
                         : '';
                     const riskBadge = risk === undefined || risk === null ? '<span class="badge-status badge-muted" title="Nunca escaneado">—</span>'
                         : risk >= 7 ? `<span class="badge-status badge-danger" title="Risk score ${risk}">🛡 ALTO</span>`
