@@ -534,11 +534,14 @@ try {
     foreach ($u in $result.Updates) {
         $kb = ""
         try { if ($u.KBArticleIDs.Count -gt 0) { $kb = "KB" + $u.KBArticleIDs[0] } } catch {}
+        $utype = $null
+        try { $utype = [int]$u.Type } catch {}
         $pending += @{
             title    = $u.Title
             kb       = $kb
             severity = if ($u.MsrcSeverity) { "$($u.MsrcSeverity)" } else { "None" }
             reboot   = [bool]($u.InstallationBehavior.RebootBehavior -gt 1)
+            type     = $utype
         }
     }
     $out.pending = $pending
