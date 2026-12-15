@@ -279,7 +279,17 @@ def checkin(body: CheckinPayload, db: Session = Depends(get_db)):
 @router.get("", response_model=list[HostResponse])
 def list_hosts(db: Session = Depends(get_db), _=Depends(get_read_principal)):
     _auto_legacy_check(db)
-    return db.query(Host).filter(Host.is_legacy == False).order_by(Host.hostname).all()
+    hosts = db.query(Host).filter(Host.is_legacy == False).order_by(Host.hostname).all()
+    # IP já registrado em HostNetwork (anterior à migração da issue #2) — não
+    # confirmado por coleta; serve para sinalizar divergência com o DNS sem
+    # promovê-lo a ip_address confirmado.
+    net_map = {}
+    for r in db.query(HostNetwork).order_by(HostNetwork.id.asc()).all():
+        if r.ip and r.host_id not in net_map:
+            net_map[r.host_id] = r.ip
+    for h in hosts:
+        h.network_ip = net_map.get(h.id)
+    return hosts
 
 
 @router.get("/by-anydesk/{anydesk_id}")
@@ -779,11 +789,6 @@ def _collect_stream_winrm(host_id: int, host, db: Session):
         if host_obj.is_legacy:
             host_obj.is_legacy = False
             host_obj.legacy_since = None
-        # Identidade confirmada — grava o IP efetivamente usado na conexão
-        confirmed_ip = resolve_ip(target)
-        if confirmed_ip:
-            host_obj.ip_address = confirmed_ip
-            host_obj.ip_updated_at = datetime.utcnow()
         db.commit()
 
         now = datetime.utcnow()
@@ -843,6 +848,7 @@ def _collect_stream_winrm(host_id: int, host, db: Session):
 
         # ---- REDE ----
         yield sse({"type": "step", "step": "network", "message": "🌐 Coletando rede..."})
+        network = []  # IPs que a própria máquina informou (sessão validada)
         try:
             raw = _run_ps(session, _ps_network())
             parsed = _safe_json(raw, "network")
@@ -855,13 +861,38 @@ def _collect_stream_winrm(host_id: int, host, db: Session):
             yield sse({"type": "step_ok", "step": "network", "message": f"✓ {len(network)} adaptador(es): {ips}"})
             total_success += 1
         except Exception as e:
+            db.rollback()
             yield sse({"type": "step_fail", "step": "network", "message": f"✗ Falha: {str(e)[:100]}"})
             total_fail += 1
+
+        # ---- IP CONFIRMADO ----
+        # A resolução DNS sozinha não confirma o destino da conexão validada
+        # (múltiplos A/dual stack podem apontar para outro endereço): grava como
+        # confirmado só se o IP resolvido estiver entre os IPs que a própria
+        # máquina informou na coleta (sessão validada).
+        try:
+            resolved_now = resolve_ip(target)
+            machine_ips = set()
+            for n in network:
+                for part in (n.get("ip") or "").split(","):
+                    part = part.strip()
+                    if part:
+                        machine_ips.add(part)
+            if resolved_now and resolved_now in machine_ips:
+                host_obj.ip_address = resolved_now
+                host_obj.ip_updated_at = datetime.utcnow()
+                db.commit()
+        except Exception:
+            db.rollback()
 
         # ---- LICENÇAS (timeout controlado por step) ----
         yield sse({"type": "step", "step": "licenses", "message": "🔑 Coletando licenças..."})
         try:
             lic_session = _connect(target, cfg, operation_timeout_sec=20, read_timeout_sec=25)
+            # Segunda conexão: a identidade precisa ser validada NESTA sessão,
+            # antes de qualquer script — validar a primeira sessão não valida esta
+            # (registros A múltiplos/DNS mudando podem levar a outra máquina).
+            require_host_identity(lic_session, host.hostname, target)
             licenses = []
             for ps_func, label in [(_ps_windows_license, "windows"), (_ps_office_license, "office")]:
                 try:
@@ -1583,6 +1614,8 @@ def get_host(host_id: int, db: Session = Depends(get_db), _=Depends(get_read_pri
     hardware = db.query(HostHardware).filter(HostHardware.host_id == host_id).first()
     disks = db.query(HostDisk).filter(HostDisk.host_id == host_id).all()
     network = db.query(HostNetwork).filter(HostNetwork.host_id == host_id).all()
+    # IP em HostNetwork (anterior à migração) — não confirmado por coleta
+    host.network_ip = network[0].ip if network else None
     licenses = db.query(HostLicense).filter(HostLicense.host_id == host_id).all()
     software = db.query(HostSoftware).filter(HostSoftware.host_id == host_id).all()
     remote_access = db.query(HostRemoteAccess).filter(HostRemoteAccess.host_id == host_id).first()

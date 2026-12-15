@@ -142,18 +142,35 @@ def names_match(expected_hostname, remote_name):
     return expected == remote
 
 
-def resolve_ip(target):
-    """Resolve o IP de um target (mesma resolução usada pela conexão WinRM).
-    Retorna None se não resolver."""
+def resolve_ip(target, timeout_sec=5):
+    """Resolve o IP de um target (mesma resolução usada pela conexão WinRM)
+    com prazo controlado: roda numa thread daemon e desiste após timeout_sec
+    para não travar varreduras/coletas sequenciais com resolver lento.
+    Retorna None se não resolver ou estourar o prazo."""
     import socket
-    try:
-        infos = socket.getaddrinfo(target, None)
-        for af, _, _, _, addr in infos:
-            if af == socket.AF_INET:
-                return addr[0]
-        return infos[0][4][0] if infos else None
-    except (socket.gaierror, OSError):
-        return None
+    import threading
+    holder = []
+
+    def _worker():
+        try:
+            infos = socket.getaddrinfo(target, None)
+            ip = None
+            for af, _, _, _, addr in infos:
+                if af == socket.AF_INET:
+                    ip = addr[0]
+                    break
+            if ip is None and infos:
+                ip = infos[0][4][0]
+            holder.append(ip)
+        except Exception:
+            holder.append(None)
+
+    t = threading.Thread(target=_worker, daemon=True)
+    t.start()
+    t.join(timeout=timeout_sec)
+    if t.is_alive():
+        return None  # prazo estourou; a thread daemon não bloqueia o chamador
+    return holder[0] if holder else None
 
 
 def _ps_identity():

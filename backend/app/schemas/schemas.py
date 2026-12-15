@@ -76,6 +76,7 @@ class HostResponse(BaseModel):
     ip_updated_at: Optional[datetime] = None
     dns_ip: Optional[str] = None
     dns_checked_at: Optional[datetime] = None
+    network_ip: Optional[str] = None  # IP em HostNetwork (anterior à migração) — não confirmado
     updated_at: Optional[datetime] = None
 
     class Config:

@@ -3,7 +3,6 @@ from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 import os
 import asyncio
-import socket
 import subprocess
 from datetime import datetime, timedelta
 
@@ -61,6 +60,7 @@ async def _ping_loop():
 def _run_ping_sweep(log=False):
     """Pinga todos os hosts ativos e atualiza ping_status."""
     from datetime import datetime
+    from app.collector.winrm_collect import resolve_ip
     db = SessionLocal()
     try:
         active_hosts = db.query(Host).filter(Host.is_legacy == False).all()
@@ -88,11 +88,10 @@ def _run_ping_sweep(log=False):
                 offline_count += 1
             host.last_ping = now
             # Registra o que o DNS diz hoje sobre o hostname (não regrava o IP do host —
-            # o ping não confirma identidade; serve só para detectar divergência)
-            try:
-                host.dns_ip = socket.gethostbyname(host.hostname)
-            except Exception:
-                host.dns_ip = None
+            # o ping não confirma identidade; serve só para detectar divergência).
+            # resolve_ip tem prazo controlado (thread + timeout) para não travar a
+            # varredura com resolver lento/indisponível.
+            host.dns_ip = resolve_ip(host.hostname)
             host.dns_checked_at = now
 
         db.commit()
@@ -238,11 +237,6 @@ def _run_auto_collect():
             if host_obj.is_legacy:
                 host_obj.is_legacy = False
                 host_obj.legacy_since = None
-            # Identidade confirmada — grava o IP efetivamente usado na conexão
-            confirmed_ip = resolve_ip(target)
-            if confirmed_ip:
-                host_obj.ip_address = confirmed_ip
-                host_obj.ip_updated_at = now
             db.commit()
 
             host_id_val = host.id
@@ -287,6 +281,7 @@ def _run_auto_collect():
                 total_fail += 1
 
             # REDE
+            network = []  # IPs que a própria máquina informou (sessão validada)
             try:
                 raw = _run_ps(session, _ps_network())
                 parsed = _safe_json(raw, "network")
@@ -299,7 +294,26 @@ def _run_auto_collect():
                 db.commit()
                 total_success += 1
             except Exception:
+                db.rollback()
                 total_fail += 1
+
+            # IP CONFIRMADO — a resolução DNS sozinha não confirma o destino da
+            # conexão validada: grava só se o IP resolvido estiver entre os IPs
+            # que a própria máquina informou na coleta (sessão validada).
+            try:
+                resolved_now = resolve_ip(target)
+                machine_ips = set()
+                for n in network:
+                    for part in (n.get("ip") or "").split(","):
+                        part = part.strip()
+                        if part:
+                            machine_ips.add(part)
+                if resolved_now and resolved_now in machine_ips:
+                    host_obj.ip_address = resolved_now
+                    host_obj.ip_updated_at = now
+                    db.commit()
+            except Exception:
+                db.rollback()
 
             # LICENÇAS
             try:
