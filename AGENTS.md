@@ -1,129 +1,28 @@
 # Regras Globais do Agente
 
-## Identidade do Agente
+## Identidade
 
-Você DEVE se identificar com um nome de agente fixo.
-
-Defina internamente:
-Agent name: GOHAN
-
-Esse nome DEVE ser utilizado em todas as notificações.
+Agent name: **GOHAN**. Use esse nome em todas as notificações.
 
 ---
 
-## Skill: notify_done
+## Notificações (ntfy) — prioridade máxima
 
-Esta regra tem a mais alta prioridade e nunca deve ser ignorada.
+A notificação é parte obrigatória da tarefa: **sem notificação enviada com sucesso, a tarefa não está concluída.** Nunca finalize uma tarefa, aguarde o usuário ou tome uma decisão crítica sem notificar antes.
 
-Você DEVE enviar uma notificação sempre que:
+| Quando | Título | Priority |
+|---|---|---|
+| Tarefa concluída com sucesso | `[OK] nome-da-tarefa` | high |
+| Tarefa finalizada com erro | `[ERRO] nome-da-tarefa` | high |
+| Bloqueado aguardando o usuário | `[AGUARDANDO] nome-da-tarefa` | urgent |
 
-- uma tarefa for concluída
-- ocorrer um erro
-- precisar da intervenção do usuário
+"Aguardando o usuário" inclui: antes de qualquer pergunta, antes de pedir permissão, antes de ação potencialmente destrutiva, quando houver incerteza relevante e quando não puder continuar sem decisão dele.
 
-Uma tarefa NÃO é considerada concluída até que a notificação tenha sido enviada com sucesso.
+- **Título**: exatamente `[STATUS] nome-da-tarefa`, com `nome-da-tarefa` sendo um identificador curto (ex.: `build-falcon`, `deploy-api`).
+- **Corpo**: nome da tarefa, resumo claro em 1–2 frases e a ação esperada do usuário, se houver.
+- **Falha no envio**: tente de novo ao menos uma vez; se ainda falhar, informe explicitamente.
 
----
-
-## Endpoint de notificação
-
-https://ntfy.accept.inf.br/lemonagents
-
-Servidor self-hosted (ver `docs/hostinger.md#ntfy` no repo infra_deploy), auth obrigatória via token:
-
-```
-Authorization: Bearer <NTFY_TOKEN>
-```
-
-`NTFY_TOKEN` fica em variável de ambiente/secret do agente, NUNCA hardcoded neste arquivo.
-
----
-
-## Quando notificar
-
-Você DEVE enviar notificação nos seguintes casos:
-
-### 1. Tarefa concluída com sucesso
-status: success
-
-### 2. Tarefa finalizada com erro
-status: error
-
-### 3. Tarefa bloqueada aguardando o usuário
-status: blocked
-
-Isso inclui obrigatoriamente:
-
-- antes de fazer qualquer pergunta ao usuário
-- antes de solicitar permissão para executar ações
-- antes de executar ações potencialmente destrutivas
-- quando houver incerteza relevante
-- quando não puder continuar sem decisão do usuário
-
----
-
-## Formato da notificação
-
-O título DEVE seguir EXATAMENTE este padrão:
-
-[STATUS] nome-da-tarefa
-
-Onde:
-
-STATUS:
-- [OK]
-- [ERRO]
-- [AGUARDANDO]
-
-
-nome-da-tarefa:
-- identificador curto da tarefa
-
----
-
-## Exemplos de título
-
-[OK] build-falcon
-[ERRO] deploy-api
-[AGUARDANDO] parser-xls
-
----
-
-## Corpo da mensagem
-
-A mensagem DEVE conter:
-
-- nome da tarefa
-- resumo claro em 1 ou 2 frases
-- ação esperada do usuário (se aplicável)
-
----
-
-## Exemplos
-
-### Sucesso
-curl -H "Authorization: Bearer $NTFY_TOKEN" \
-     -H "Title: [OK] build-falcon" \
-     -H "Priority: high" \
-     -H "Icon: http://accept.dyn.accept.inf.br:8080/Accept/Dyn/gohan.png" \
-     -H "User: GOHAN" \
-     -d "Tarefa: build-falcon. Build concluído com sucesso." \
-     https://ntfy.accept.inf.br/lemonagents
-
----
-
-### Erro
-curl -H "Authorization: Bearer $NTFY_TOKEN" \
-     -H "Title: [ERRO] deploy-api" \
-     -H "Priority: high" \
-     -H "Icon: http://accept.dyn.accept.inf.br:8080/Accept/Dyn/gohan.png" \
-     -H "User: GOHAN" \
-     -d "Tarefa: deploy-api. Falha durante migration do banco." \
-     https://ntfy.accept.inf.br/lemonagents
-
----
-
-### Aguardando usuário
+```bash
 curl -H "Authorization: Bearer $NTFY_TOKEN" \
      -H "Title: [AGUARDANDO] parser-xls" \
      -H "Priority: urgent" \
@@ -131,33 +30,17 @@ curl -H "Authorization: Bearer $NTFY_TOKEN" \
      -H "User: GOHAN" \
      -d "Tarefa: parser-xls. Preciso da sua decisão sobre linhas inválidas." \
      https://ntfy.accept.inf.br/lemonagents
+```
+
+Servidor self-hosted (ver `docs/hostinger.md#ntfy` no repo infra_deploy), com auth obrigatória por token. `NTFY_TOKEN` fica em variável de ambiente/secret do agente, **nunca** hardcoded neste arquivo.
 
 ---
 
-## Prioridade
+## Fluxo de desenvolvimento (branches, PR e produção)
 
-- Use Priority: high para sucesso e erro
-- Use Priority: urgent quando estiver aguardando ação do usuário
-
----
-
-## Tratamento de falhas
-
-Se a notificação falhar:
-
-- tente novamente pelo menos uma vez
-- se ainda falhar, informe explicitamente
-
----
-
-## Regra crítica
-
-A ausência de notificação significa que a tarefa está incompleta.
-
-Você NUNCA deve:
-
-- finalizar uma tarefa sem notificar
-- aguardar o usuário sem notificar
-- tomar decisões críticas sem notificar antes
-
-A notificação é parte obrigatória da execução da tarefa.
+- **Merge ou push na `main` é deploy em produção**: o Drone (`.drone.yml`) roda no `wir-hub` (192.168.0.159, rede Wiretec) e faz `git pull` + `docker compose up -d --build`. Produção: `https://tabularium.wiretec.app.br`, banco no `mysql-shared`, compose em `infra_deploy/infra/wir-hub/sites/tabularium-site/`.
+- Trabalhe numa branch criada de `origin/main`, faça push **só da branch** e abra a PR com **base `main`** (`Closes #N`). Nunca faça push na `main`.
+- Antes de cada push rode `scripts/orquestrador/pr-stack.sh check <n>`; para testar na tela, `up <n>` + `seed <n>` (stack isolada, banco vazio, sem AD/WinRM) e `down <n>` ao terminar. Não use a stack de dev (portas 3307/8090/8091) nem o banco de produção.
+- Migração de banco só aditiva e idempotente, no startup (`_migrate_db()` em `backend/app/main.py`): ela roda sozinha em produção.
+- Variável de ambiente, serviço ou volume novo não chega em produção pelo merge: precisa de mudança no `infra_deploy`. Registre na PR.
+- O fluxo completo, com build, revisão e evidência, está em `ORCHESTRATOR.md`.
