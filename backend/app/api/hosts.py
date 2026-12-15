@@ -279,7 +279,17 @@ def checkin(body: CheckinPayload, db: Session = Depends(get_db)):
 @router.get("", response_model=list[HostResponse])
 def list_hosts(db: Session = Depends(get_db), _=Depends(get_read_principal)):
     _auto_legacy_check(db)
-    return db.query(Host).filter(Host.is_legacy == False).order_by(Host.hostname).all()
+    hosts = db.query(Host).filter(Host.is_legacy == False).order_by(Host.hostname).all()
+    # IP já registrado em HostNetwork (anterior à migração da issue #2) — não
+    # confirmado por coleta; serve para sinalizar divergência com o DNS sem
+    # promovê-lo a ip_address confirmado.
+    net_map = {}
+    for r in db.query(HostNetwork).order_by(HostNetwork.id.asc()).all():
+        if r.ip and r.host_id not in net_map:
+            net_map[r.host_id] = r.ip
+    for h in hosts:
+        h.network_ip = net_map.get(h.id)
+    return hosts
 
 
 @router.get("/by-anydesk/{anydesk_id}")
@@ -717,6 +727,7 @@ def _collect_stream_winrm(host_id: int, host, db: Session):
         _ps_hardware, _ps_disks, _ps_network,
         _ps_windows_license, _ps_office_license, _ps_software,
         _ps_anydesk, _ps_ultravnc,
+        is_ip_address, resolve_ips, select_confirmed_ip, require_host_identity, HostIdentityError,
     )
 
     cfg = _get_settings(db)
@@ -731,6 +742,18 @@ def _collect_stream_winrm(host_id: int, host, db: Session):
     def event_stream():
         yield sse({"type": "start", "hostname": host.hostname})
 
+        # Host cadastrado só por IP: identidade não confirmável — nem conecta
+        if is_ip_address(host.hostname):
+            msg = f"{host.hostname} — host cadastrado só por IP; identidade não confirmável. Coleta bloqueada."
+            log_activity(db, activity_type="manual_collect", hostname=host.hostname, host_id=host_id_val,
+                         status="error", message=f"Coleta manual: {msg}",
+                         details={"requested": host.hostname, "reason": "hostname_is_ip"},
+                         source="manual")
+            db.commit()
+            yield sse({"type": "error", "step": "connect", "message": msg})
+            yield sse({"type": "done", "success": False, "message": "Coleta bloqueada: identidade não confirmável"})
+            return
+
         # Conecta WinRM
         target = _make_fqdn(host.hostname, cfg.get("search", ""))
         try:
@@ -740,7 +763,18 @@ def _collect_stream_winrm(host_id: int, host, db: Session):
             result = session.run_ps("Write-Output 'OK'")
             if result.status_code != 0:
                 raise RuntimeError("WinRM não respondeu ao teste")
+            # Identidade: mesma sessão, antes de qualquer coleta
+            require_host_identity(session, host.hostname, target)
             yield sse({"type": "step_ok", "step": "connect", "message": f"Conectado em {target}"})
+        except HostIdentityError as e:
+            log_activity(db, activity_type="manual_collect", hostname=host.hostname, host_id=host_id_val,
+                         status="error", message=f"Coleta manual: {str(e)}",
+                         details={"requested": host.hostname, "reason": "identity_not_confirmed"},
+                         source="manual")
+            db.commit()
+            yield sse({"type": "error", "step": "connect", "message": f"Identidade não confirmada: {str(e)}"})
+            yield sse({"type": "done", "success": False, "message": "Coleta abortada: identidade não confirmada"})
+            return
         except Exception as e:
             yield sse({"type": "error", "step": "connect", "message": f"Falha na conexão: {str(e)[:200]}"})
             yield sse({"type": "done", "success": False, "message": "Falha na conexão"})
@@ -814,6 +848,7 @@ def _collect_stream_winrm(host_id: int, host, db: Session):
 
         # ---- REDE ----
         yield sse({"type": "step", "step": "network", "message": "🌐 Coletando rede..."})
+        network = []  # IPs que a própria máquina informou (sessão validada)
         try:
             raw = _run_ps(session, _ps_network())
             parsed = _safe_json(raw, "network")
@@ -826,13 +861,32 @@ def _collect_stream_winrm(host_id: int, host, db: Session):
             yield sse({"type": "step_ok", "step": "network", "message": f"✓ {len(network)} adaptador(es): {ips}"})
             total_success += 1
         except Exception as e:
+            db.rollback()
             yield sse({"type": "step_fail", "step": "network", "message": f"✗ Falha: {str(e)[:100]}"})
             total_fail += 1
+
+        # ---- IP CONFIRMADO ----
+        # A resolução DNS sozinha não confirma o destino da conexão validada
+        # (múltiplos A/dual stack podem apontar para outro endereço): grava como
+        # confirmado só entre os candidatos DNS presentes nos IPs que a própria
+        # máquina informou na coleta (sessão validada).
+        try:
+            resolved_now = select_confirmed_ip(resolve_ips(target), network)
+            if resolved_now:
+                host_obj.ip_address = resolved_now
+                host_obj.ip_updated_at = datetime.utcnow()
+                db.commit()
+        except Exception:
+            db.rollback()
 
         # ---- LICENÇAS (timeout controlado por step) ----
         yield sse({"type": "step", "step": "licenses", "message": "🔑 Coletando licenças..."})
         try:
             lic_session = _connect(target, cfg, operation_timeout_sec=20, read_timeout_sec=25)
+            # Segunda conexão: a identidade precisa ser validada NESTA sessão,
+            # antes de qualquer script — validar a primeira sessão não valida esta
+            # (registros A múltiplos/DNS mudando podem levar a outra máquina).
+            require_host_identity(lic_session, host.hostname, target)
             licenses = []
             for ps_func, label in [(_ps_windows_license, "windows"), (_ps_office_license, "office")]:
                 try:
@@ -1222,6 +1276,11 @@ def action_ping(host_id: int, db: Session = Depends(get_db), _=Depends(get_curre
     except Exception as e:
         debug.append(f"DNS erro: {e}")
 
+    # Registra o que o DNS diz (só comparação/divergência — não regrava o IP do host;
+    # resolução de DNS não confirma identidade)
+    host.dns_ip = resolved_ip
+    host.dns_checked_at = datetime.utcnow()
+
     # 3. Executa ping
     try:
         result = subprocess.run(
@@ -1549,6 +1608,8 @@ def get_host(host_id: int, db: Session = Depends(get_db), _=Depends(get_read_pri
     hardware = db.query(HostHardware).filter(HostHardware.host_id == host_id).first()
     disks = db.query(HostDisk).filter(HostDisk.host_id == host_id).all()
     network = db.query(HostNetwork).filter(HostNetwork.host_id == host_id).all()
+    # IP em HostNetwork (anterior à migração) — não confirmado por coleta
+    host.network_ip = network[0].ip if network else None
     licenses = db.query(HostLicense).filter(HostLicense.host_id == host_id).all()
     software = db.query(HostSoftware).filter(HostSoftware.host_id == host_id).all()
     remote_access = db.query(HostRemoteAccess).filter(HostRemoteAccess.host_id == host_id).first()

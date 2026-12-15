@@ -60,6 +60,7 @@ async def _ping_loop():
 def _run_ping_sweep(log=False):
     """Pinga todos os hosts ativos e atualiza ping_status."""
     from datetime import datetime
+    from app.collector.winrm_collect import resolve_ip
     db = SessionLocal()
     try:
         active_hosts = db.query(Host).filter(Host.is_legacy == False).all()
@@ -86,6 +87,14 @@ def _run_ping_sweep(log=False):
                 host.ping_status = "offline"
                 offline_count += 1
             host.last_ping = now
+            # Registra o que o DNS diz hoje sobre o hostname (não regrava o IP do host —
+            # o ping não confirma identidade; serve só para detectar divergência).
+            # Guarda o primeiro A (ou IPv6 sem A); alerta compara com essa observação,
+            # inclusive se outro A foi corroborado pela máquina durante a coleta.
+            # resolve_ip tem prazo controlado (thread + timeout) para não travar a
+            # varredura com resolver lento/indisponível.
+            host.dns_ip = resolve_ip(host.hostname)
+            host.dns_checked_at = now
 
         db.commit()
 
@@ -163,6 +172,7 @@ def _run_auto_collect():
         _ps_hardware, _ps_disks, _ps_network,
         _ps_windows_license, _ps_office_license, _ps_software,
         _ps_anydesk, _ps_ultravnc,
+        is_ip_address, resolve_ips, select_confirmed_ip, require_host_identity, HostIdentityError,
     )
     import json as json_mod
 
@@ -184,12 +194,36 @@ def _run_auto_collect():
 
         for host in active_hosts:
             target = _make_fqdn(host.hostname, cfg.get("search", ""))
+
+            # Host cadastrado só por IP: identidade não confirmável — não conecta, não coleta
+            if is_ip_address(host.hostname):
+                stats["errors"] += 1
+                log_activity(db, activity_type="collector_checkin", hostname=host.hostname, host_id=host.id,
+                             status="error",
+                             message=f"Coleta auto: {host.hostname} — host cadastrado só por IP; "
+                                     f"identidade não confirmável. Coleta bloqueada.",
+                             details={"requested": host.hostname, "reason": "hostname_is_ip"},
+                             source="system")
+                db.commit()
+                continue
+
             try:
                 session = _connect(target, cfg, operation_timeout_sec=15, read_timeout_sec=20)
                 # Teste rápido com timeout curto
                 test = session.run_ps("Write-Output 'OK'")
                 if test.status_code != 0:
                     raise RuntimeError("WinRM não respondeu")
+                # Identidade: mesma sessão, antes de qualquer coleta
+                require_host_identity(session, host.hostname, target)
+            except HostIdentityError as e:
+                stats["errors"] += 1
+                log_activity(db, activity_type="collector_checkin", hostname=host.hostname, host_id=host.id,
+                             status="error",
+                             message=f"Coleta auto: {str(e)}",
+                             details={"requested": host.hostname, "reason": "identity_not_confirmed"},
+                             source="system")
+                db.commit()
+                continue
             except Exception as e:
                 stats["offline"] += 1
                 log_activity(db, activity_type="collector_checkin", hostname=host.hostname, host_id=host.id,
@@ -249,6 +283,7 @@ def _run_auto_collect():
                 total_fail += 1
 
             # REDE
+            network = []  # IPs que a própria máquina informou (sessão validada)
             try:
                 raw = _run_ps(session, _ps_network())
                 parsed = _safe_json(raw, "network")
@@ -261,7 +296,20 @@ def _run_auto_collect():
                 db.commit()
                 total_success += 1
             except Exception:
+                db.rollback()
                 total_fail += 1
+
+            # IP CONFIRMADO — a resolução DNS sozinha não confirma o destino da
+            # conexão validada: considera todos os candidatos, mas grava só entre os IPs
+            # que a própria máquina informou na coleta (sessão validada).
+            try:
+                resolved_now = select_confirmed_ip(resolve_ips(target), network)
+                if resolved_now:
+                    host_obj.ip_address = resolved_now
+                    host_obj.ip_updated_at = now
+                    db.commit()
+            except Exception:
+                db.rollback()
 
             # LICENÇAS
             try:
@@ -491,18 +539,52 @@ def _run_auto_network_discovery():
         # Verifica quais já existem
         existing_hostnames = {h.hostname.upper() for h in db.query(Host).all()}
         existing_ips = set()
-        for r in db.query(HostNetwork.ip).filter(HostNetwork.ip.isnot(None)).all():
+        ip_owner = {}  # ip -> hostname do host que já tem esse IP registrado
+        hosts_by_id = {h.id: h.hostname for h in db.query(Host).all()}
+        for r in db.query(HostNetwork.ip, HostNetwork.host_id).filter(HostNetwork.ip.isnot(None)).all():
             if r.ip:
                 existing_ips.add(r.ip)
+                if r.ip not in ip_owner:
+                    ip_owner[r.ip] = hosts_by_id.get(r.host_id)
 
         new_hosts = []
+        ip_conflicts = []  # IP já registrado em outro host, mas com hostname resolvido diferente
         for h in found:
             hostname = h.get("hostname") or ""
             ip = h["ip"]
-            if hostname.upper() not in existing_hostnames and ip not in existing_ips:
-                new_hosts.append(h)
+            if hostname.upper() in existing_hostnames:
+                continue
+            if ip in existing_ips:
+                # IP de outro host com hostname diferente: possível máquina nova no IP
+                # de um host antigo (DNS/rede mudou). Não descarta em silêncio: registra
+                # e, se tem nome resolvido, cria o host novo (abaixo).
+                ip_conflicts.append({
+                    "ip": ip,
+                    "resolved_hostname": hostname,
+                    "existing_host": ip_owner.get(ip),
+                })
+                if hostname:
+                    new_hosts.append(h)
+                continue
+            new_hosts.append(h)
 
-        print(f"[net-discovery-auto] {len(found)} hosts com SSH, {len(new_hosts)} novos")
+        print(f"[net-discovery-auto] {len(found)} hosts com SSH, {len(new_hosts)} novos, {len(ip_conflicts)} conflito(s) de IP")
+
+        # Conflitos de IP não são descartados em silêncio — registra cada um na atividade
+        for c in ip_conflicts:
+            resolved = c.get("resolved_hostname") or "sem hostname resolvido"
+            log_activity(db,
+                activity_type="discovery_run",
+                hostname=c.get("existing_host"),
+                status="warning",
+                message=(f"Network Discovery auto: IP {c['ip']} já registrado para "
+                         f"{c.get('existing_host') or 'outro host'}, mas o hostname resolvido é "
+                         f"{resolved} — possível máquina nova no IP de um host antigo"),
+                details=c,
+                source="system",
+            )
+        if ip_conflicts:
+            db.commit()
 
         # Auto-importa se habilitado
         if auto_import and new_hosts:
@@ -918,6 +1000,19 @@ def _migrate_db():
                 "ALTER TABLE hosts ADD COLUMN so_type ENUM('windows','linux','unknown') DEFAULT 'unknown'"
             ))
             print("[migration] Adicionado so_type na tabela hosts")
+
+        # IP confirmado na coleta + o que o DNS diz (issue #2) — colunas aditivas
+        for col, ddl in [
+            ("ip_address", "VARCHAR(45) DEFAULT NULL"),
+            ("ip_updated_at", "DATETIME DEFAULT NULL"),
+            ("dns_ip", "VARCHAR(45) DEFAULT NULL"),
+            ("dns_checked_at", "DATETIME DEFAULT NULL"),
+        ]:
+            if col not in columns:
+                conn.execute(sqlalchemy.text(
+                    f"ALTER TABLE hosts ADD COLUMN {col} {ddl}"
+                ))
+                print(f"[migration] Adicionado {col} na tabela hosts")
 
         conn.commit()
     except Exception as e:

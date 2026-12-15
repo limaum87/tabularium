@@ -123,6 +123,11 @@
             window.location.href = '/hosts.html';
         }
 
+        // Hostname, IP e dados de inventário não são confiáveis — sempre escapa antes do innerHTML
+        function esc(s) {
+            return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+        }
+
         async function loadHost() {
             mainContent.innerHTML = `<div style="padding:60px;text-align:center;color:var(--text-muted);font-family:var(--font-mono);">Carregando...</div>`;
 
@@ -138,12 +143,38 @@
             const soIcon = soType === 'linux' ? '🐧' : soType === 'windows' ? '🪟' : '❓';
             const soLabel = soType === 'linux' ? 'Linux' : soType === 'windows' ? 'Windows' : 'Desconhecido';
 
+            // IP vs o que o DNS diz hoje (issue #2).
+            // ip_address = confirmado na coleta; network_ip = IP anterior em HostNetwork (não confirmado).
+            const currentIp = h.ip_address || h.network_ip;
+            const ipUnconfirmed = !h.ip_address && !!h.network_ip;
+            const ipDivergent = currentIp && h.dns_ip && currentIp !== h.dns_ip;
+            const infoCell = 'width:240px;color:var(--text-muted);font-size:12px;text-transform:uppercase;letter-spacing:0.08em;';
+            const ipPanel = `
+                <div class="panel animate-in" style="margin-bottom:20px;${ipDivergent ? 'border-left:3px solid var(--warning);' : ''}">
+                    <div class="panel-header">
+                        <span class="panel-title">🌐 IP & Identidade</span>
+                        ${ipDivergent ? `<span class="badge-status badge-warning">⚠ IP ${ipUnconfirmed ? 'registrado (não confirmado)' : 'gravado'} difere do DNS</span>` : ''}
+                    </div>
+                    <div class="panel-body">
+                        <table class="data-table">
+                            <tbody>
+                                <tr><td style="${infoCell}">IP atual (confirmado na coleta)</td><td class="mono">${esc(h.ip_address || '—')}</td></tr>
+                                ${ipUnconfirmed ? `<tr><td style="color:var(--text-muted);font-size:12px;text-transform:uppercase;letter-spacing:0.08em;">IP registrado (não confirmado)</td><td class="mono">${esc(h.network_ip)}</td></tr>` : ''}
+                                <tr><td style="color:var(--text-muted);font-size:12px;text-transform:uppercase;letter-spacing:0.08em;">IP atualizado em</td><td class="mono">${h.ip_updated_at ? new Date(h.ip_updated_at).toLocaleString('pt-BR') : '—'}</td></tr>
+                                <tr><td style="color:var(--text-muted);font-size:12px;text-transform:uppercase;letter-spacing:0.08em;">IP segundo o DNS</td><td class="mono">${esc(h.dns_ip || '—')}</td></tr>
+                                <tr><td style="color:var(--text-muted);font-size:12px;text-transform:uppercase;letter-spacing:0.08em;">DNS verificado em</td><td class="mono">${h.dns_checked_at ? new Date(h.dns_checked_at).toLocaleString('pt-BR') : '—'}</td></tr>
+                            </tbody>
+                        </table>
+                        ${ipDivergent ? `<div style="margin-top:10px;font-size:11px;color:var(--warning);font-family:var(--font-mono);">⚠ ${ipUnconfirmed ? 'O IP registrado' : 'O IP gravado'} (${esc(currentIp)}) difere do IP que o DNS aponta hoje (${esc(h.dns_ip)}). Pode ser registro DNS desatualizado ou troca de IP recente — rode uma coleta para validar a identidade da máquina.</div>` : ''}
+                    </div>
+                </div>`;
+
             mainContent.innerHTML = `
             <div class="page-header">
                 <div style="display:flex;align-items:center;gap:16px;">
                     <a href="/hosts.html" style="color:var(--text-muted);font-size:20px;">←</a>
                     <div>
-                        <h1>${h.hostname}</h1>
+                        <h1>${esc(h.hostname)}</h1>
                         <p class="page-subtitle">${h.domain || 'Sem domínio'} · ${soIcon} SO: <span class="badge-status ${soType === 'linux' ? 'badge-success' : soType === 'windows' ? 'badge-success' : 'badge-muted'}">${soLabel}</span> · 📡 Ping: <span class="badge-status ${h.ping_status === 'online' ? 'badge-success' : h.ping_status === 'offline' ? 'badge-danger' : 'badge-muted'}">${h.ping_status || '?'}</span> · 🔌 Status: <span class="badge-status ${badgeClass}">${h.status}</span> · Último contato: ${dt}</p>
                     </div>
                 </div>
@@ -158,6 +189,8 @@
                 <div id="action-result" style="display:none;"></div>
             </div>
             <div class="page-body">
+                ${ipPanel}
+
                 <!-- Hardware -->
                 <div class="panel animate-in" style="margin-bottom:20px;">
                     <div class="panel-header"><span class="panel-title">Hardware</span></div>
@@ -338,7 +371,10 @@
                                     }
                                     // UltraVNC
                                     if (ra.ultravnc_installed) {
-                                        const ip = (data.network && data.network.length > 0 && data.network[0].ip) ? data.network[0].ip.split(',')[0] : h.hostname;
+                                        // Usa o IP confirmado na coleta quando houver (issue #2)
+                                        const ip = h.ip_address
+                                            ? h.ip_address.split(',')[0]
+                                            : ((data.network && data.network.length > 0 && data.network[0].ip) ? data.network[0].ip.split(',')[0] : h.hostname);
                                         const port = ra.ultravnc_port || 5900;
                                         rows += `<tr>
                                             <td style="color:var(--text-muted);font-size:12px;text-transform:uppercase;letter-spacing:0.08em;">UltraVNC</td>
@@ -410,7 +446,7 @@
             function addLine(cls, msg) {
                 const line = document.createElement('div');
                 line.className = `console-line ${cls}`;
-                line.innerHTML = `<span class="timestamp">[${ts()}]</span>${msg}`;
+                line.innerHTML = `<span class="timestamp">[${ts()}]</span>${esc(msg)}`;
                 output.appendChild(line);
                 output.scrollTop = output.scrollHeight;
             }
@@ -562,7 +598,7 @@
             function addLine(cls, msg) {
                 const line = document.createElement('div');
                 line.className = `console-line ${cls}`;
-                line.innerHTML = `<span class="timestamp">[${ts()}]</span>${msg}`;
+                line.innerHTML = `<span class="timestamp">[${ts()}]</span>${esc(msg)}`;
                 output.appendChild(line);
                 output.scrollTop = output.scrollHeight;
             }

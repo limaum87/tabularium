@@ -72,6 +72,11 @@ class HostResponse(BaseModel):
     is_legacy: bool = False
     legacy_since: Optional[datetime] = None
     last_seen: Optional[datetime] = None
+    ip_address: Optional[str] = None
+    ip_updated_at: Optional[datetime] = None
+    dns_ip: Optional[str] = None
+    dns_checked_at: Optional[datetime] = None
+    network_ip: Optional[str] = None  # IP em HostNetwork (anterior à migração) — não confirmado
     updated_at: Optional[datetime] = None
 
     class Config:

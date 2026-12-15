@@ -108,6 +108,174 @@ def _safe_json(raw, context=""):
         return None
 
 
+# ---- Identidade do host remoto ----
+
+class HostIdentityError(RuntimeError):
+    """Identidade da máquina remota não confirmada — operação abortada por segurança."""
+
+
+def is_ip_address(name):
+    """Retorna True se a string é um endereço IP (v4 ou v6), não um hostname."""
+    import ipaddress
+    try:
+        ipaddress.ip_address(str(name).strip())
+        return True
+    except ValueError:
+        return False
+
+
+def normalize_netbios(name):
+    """Normaliza um nome para comparação NetBIOS: parte antes do primeiro
+    ponto, maiúsculas, primeiros 15 caracteres."""
+    if not name:
+        return ""
+    return str(name).strip().split(".")[0].upper()[:15]
+
+
+def names_match(expected_hostname, remote_name):
+    """Função pura e testável: o nome reportado pela máquina remota bate com o
+    hostname cadastrado?"""
+    expected = normalize_netbios(expected_hostname)
+    remote = normalize_netbios(remote_name)
+    if not expected or not remote:
+        return False
+    return expected == remote
+
+
+def resolve_ips(target, timeout_sec=5):
+    """Resolve todos os candidatos de um target
+    com prazo controlado: roda numa thread daemon e desiste após timeout_sec
+    para não travar varreduras/coletas sequenciais com resolver lento.
+    Retorna lista vazia se não resolver ou estourar o prazo.
+    Preserva a ordem do DNS, com IPv4 antes de IPv6."""
+    import socket
+    import threading
+    holder = []
+
+    def _worker():
+        try:
+            infos = socket.getaddrinfo(target, None)
+            ips = []
+            for family in (socket.AF_INET, socket.AF_INET6):
+                for af, _, _, _, addr in infos:
+                    if af == family and addr[0] not in ips:
+                        ips.append(addr[0])
+            holder.append(ips)
+        except Exception:
+            holder.append([])
+
+    t = threading.Thread(target=_worker, daemon=True)
+    t.start()
+    t.join(timeout=timeout_sec)
+    if t.is_alive():
+        return []  # prazo estourou; a thread daemon não bloqueia o chamador
+    return holder[0] if holder else []
+
+
+def resolve_ip(target, timeout_sec=5):
+    """Primeiro candidato do DNS, apenas para observação/diagnóstico, não confirmação."""
+    ips = resolve_ips(target, timeout_sec)
+    return ips[0] if ips else None
+
+
+def select_confirmed_ip(candidates, network):
+    """Interseção do DNS com os IPs informados pela máquina na sessão validada.
+
+    Desempate independente da ordem do DNS/adaptadores: menor IPv4 numérico;
+    sem IPv4 em comum, menor IPv6 numérico. DNS sozinho nunca confirma um IP.
+    """
+    import ipaddress
+
+    def parse_ip(value):
+        try:
+            return ipaddress.ip_address(value.strip())
+        except ValueError:
+            return None
+
+    machine_ips = {
+        ip for n in network for part in (n.get("ip") or "").split(",")
+        if (ip := parse_ip(part)) is not None
+    }
+    common = {
+        ip for candidate in candidates
+        if (ip := parse_ip(candidate)) is not None and ip in machine_ips
+    }
+    return str(min(common, key=lambda ip: (ip.version, int(ip)))) if common else None
+
+
+def _ps_identity():
+    return r"""
+$ErrorActionPreference = "Stop"
+$dnsName = $null
+try { $dnsName = (Get-CimInstance Win32_ComputerSystem).DNSHostName } catch {}
+$obj = @{
+    computer_name = $env:COMPUTERNAME
+    dns_hostname  = $dnsName
+    net_name      = [System.Net.Dns]::GetHostName()
+}
+$obj | ConvertTo-Json -Compress
+"""
+
+
+def _read_remote_name(session):
+    """Lê o nome da máquina remota na sessão WinRM. None se falhar ou vier vazio."""
+    try:
+        raw = _run_ps(session, _ps_identity())
+    except Exception:
+        return None
+    data = _safe_json(raw, "identity")
+    if not data:
+        return None
+    for key in ("dns_hostname", "computer_name", "net_name"):
+        value = data.get(key)
+        if value and str(value).strip():
+            return str(value).strip()
+    return None
+
+
+def _abort_if_hostname_is_ip(hostname):
+    """Host cadastrado só por IP: não há nome para conferir — aborta antes de conectar."""
+    if is_ip_address(hostname):
+        raise HostIdentityError(
+            f"Host cadastrado só por IP ({hostname}); identidade não confirmável — operação abortada."
+        )
+
+
+def require_host_identity(session, expected_hostname, target=None):
+    """Confere a identidade da máquina remota na MESMA sessão WinRM já conectada.
+
+    Chamar logo após _connect(), antes de qualquer coleta ou comando.
+
+    - Hostname cadastrado é IP → HostIdentityError (identidade não confirmável).
+    - Não conseguiu ler o nome remoto (erro ou vazio) → HostIdentityError.
+    - Nome remoto difere do cadastrado → HostIdentityError com nome pedido,
+      IP resolvido e nome encontrado (registro DNS desatualizado).
+
+    Retorna o nome remoto confirmado quando bate.
+    """
+    if is_ip_address(expected_hostname):
+        raise HostIdentityError(
+            f"Host cadastrado só por IP ({expected_hostname}); identidade não confirmável — operação abortada."
+        )
+
+    remote_name = _read_remote_name(session)
+    if not remote_name:
+        raise HostIdentityError(
+            f"Não foi possível ler o nome da máquina remota ({expected_hostname}); operação abortada."
+        )
+
+    if not names_match(expected_hostname, remote_name):
+        resolved = resolve_ip(target) if target else None
+        if resolved:
+            msg = (f"Nome {expected_hostname} resolve para IP {resolved}, que responde como "
+                   f"{remote_name} — registro DNS desatualizado. Operação abortada.")
+        else:
+            msg = (f"Nome {expected_hostname} responde como {remote_name} — "
+                   f"registro DNS desatualizado. Operação abortada.")
+        raise HostIdentityError(msg)
+    return remote_name
+
+
 # ---- Scripts PowerShell (mesmos do collector) ----
 
 def _ps_hardware():
@@ -437,8 +605,12 @@ def install_host_updates(hostname, cfg, on_step=None, reboot=False, install_time
     on_step: callback (message: str) para progresso.
     Retorna dict {found, download, install, reboot_required, ok, error}.
     """
+    _abort_if_hostname_is_ip(hostname)
     target = _make_fqdn(hostname, cfg.get("search", ""))
     session = _connect(target, cfg, operation_timeout_sec=30, read_timeout_sec=60)
+
+    # Identidade antes de executar QUALQUER coisa no host (updates podem reiniciar a máquina)
+    require_host_identity(session, hostname, target)
 
     def _notify(msg):
         if on_step:
@@ -531,8 +703,12 @@ def scan_host_patches(hostname, cfg, on_step=None):
     on_step: callback (message: str) para progresso opcional.
     Retorna dict {hotfixes, pending, status} ou levanta exceção na conexão.
     """
+    _abort_if_hostname_is_ip(hostname)
     target = _make_fqdn(hostname, cfg.get("search", ""))
     session = _connect(target, cfg, operation_timeout_sec=20, read_timeout_sec=30)
+
+    # Identidade antes de executar qualquer scan no host
+    require_host_identity(session, hostname, target)
 
     def _notify(msg):
         if on_step:
@@ -596,8 +772,12 @@ $cv = Get-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion'
 
 def collect_host(hostname, cfg):
     """Coleta todos os dados de um host via WinRM. Retorna dict com resultados."""
+    _abort_if_hostname_is_ip(hostname)
     target = _make_fqdn(hostname, cfg.get("search", ""))
     session = _connect(target, cfg)
+
+    # Identidade antes de coletar qualquer dado
+    require_host_identity(session, hostname, target)
 
     data = {"hostname": hostname}
     errors = []

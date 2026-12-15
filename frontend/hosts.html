@@ -297,6 +297,11 @@
         const mainContent = document.querySelector('.main-content');
         let discoveredHosts = [];
 
+        // Hostname, IP e dados de inventário não são confiáveis — sempre escapa antes do innerHTML
+        function esc(s) {
+            return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+        }
+
         async function loadHosts() {
             mainContent.innerHTML = `
             <div class="page-header">
@@ -379,13 +384,20 @@
                     const soLabel = h.so_type === 'linux' ? 'Linux' : h.so_type === 'windows' ? 'Windows' : '?';
                     const dt = h.last_seen ? new Date(h.last_seen).toLocaleString('pt-BR') : '—';
                     const risk = riskByHost[h.id];
+                    // IP diverge do que o DNS aponta hoje (issue #2).
+                    // ip_address = confirmado na coleta; network_ip = IP anterior em HostNetwork (não confirmado).
+                    const currentIp = h.ip_address || h.network_ip;
+                    const ipUnconfirmed = !h.ip_address && !!h.network_ip;
+                    const ipWarn = (currentIp && h.dns_ip && currentIp !== h.dns_ip)
+                        ? `<span class="badge-status badge-warning" style="margin-left:8px;" title="${ipUnconfirmed ? 'IP registrado' : 'IP gravado'} ${esc(currentIp)} (${ipUnconfirmed ? 'não confirmado' : 'confirmado na coleta'}) difere do DNS atual (${esc(h.dns_ip)})">⚠ IP divergente</span>`
+                        : '';
                     const riskBadge = risk === undefined || risk === null ? '<span class="badge-status badge-muted" title="Nunca escaneado">—</span>'
                         : risk >= 7 ? `<span class="badge-status badge-danger" title="Risk score ${risk}">🛡 ALTO</span>`
                         : risk >= 4 ? `<span class="badge-status badge-warning" title="Risk score ${risk}">🛡 MÉDIO</span>`
                         : risk > 0 ? `<span class="badge-status badge-success" title="Risk score ${risk}">🛡 BAIXO</span>`
                         : '<span class="badge-status badge-success" title="Sem CVEs expostas">🛡 OK</span>';
                     tbody.innerHTML += `<tr id="row-${h.id}">
-                        <td class="mono">${h.hostname}</td>
+                        <td class="mono">${esc(h.hostname)}${ipWarn}</td>
                         <td><span style="font-size:11px;" title="${soLabel}">${soIcon}</span></td>
                         <td>${riskBadge}</td>
                         <td><span class="badge-status ${pingBadge}">📡 ${h.ping_status || '?'}</span></td>
