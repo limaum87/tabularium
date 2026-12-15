@@ -17,6 +17,29 @@ UPDATE_TYPE_DRIVER = 2
 SETTING_KEY_IGNORE_DRIVERS = "ignore_drivers"
 SETTING_CATEGORY_PATCHES = "patches"
 
+# Representações aceitas para configurações booleanas (case-insensitive).
+# Mesma regra espelhada em frontend/settings.html (parseBoolSetting).
+_BOOL_TRUE = ("true", "1", "yes", "on", "sim")
+_BOOL_FALSE = ("false", "0", "no", "off", "nao", "não")
+
+
+def parse_bool_setting(value, default=None):
+    """Interpreta um booleano de settings (bool ou string).
+
+    Reconhece true/1/yes/on/sim e false/0/no/off/nao/não (case-insensitive,
+    espaços ignorados). Qualquer outro valor (ou ausente) devolve `default`.
+    """
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    text = str(value).strip().lower()
+    if text in _BOOL_TRUE:
+        return True
+    if text in _BOOL_FALSE:
+        return False
+    return default
+
 
 def normalize_update_type(raw):
     """Normaliza o tipo recebido (int ou string numérica) para SMALLINT ou None."""
@@ -83,7 +106,7 @@ def build_pending_kpi(software, drivers, critical, ignore_drivers):
 
 
 def ignore_drivers_enabled(db):
-    """Lê a configuração patches/ignore_drivers. Ausente = True (default)."""
+    """Lê a configuração patches/ignore_drivers. Ausente/inválido = True (default)."""
     try:
         row = (
             db.query(Setting)
@@ -92,6 +115,6 @@ def ignore_drivers_enabled(db):
         )
     except Exception:
         return True
-    if row is None or row.value is None:
+    if row is None:
         return True
-    return str(row.value).strip().lower() not in ("false", "0", "no", "off", "nao", "não")
+    return parse_bool_setting(row.value, default=True)
