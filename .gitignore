@@ -21,3 +21,6 @@ Thumbs.db
 
 # Collector logs
 collector/logs/
+
+# Stacks de PR do orquestrador (scripts/orquestrador/pr-stack.sh)
+.pr-stack/

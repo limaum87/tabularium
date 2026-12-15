@@ -1,0 +1,17 @@
+# Override usado por scripts/orquestrador/pr-stack.sh.
+# Sobe uma cópia isolada do Tabularium por PR, sem colidir com a stack de dev
+# (container_name fixo e portas 3307/8090/8091 do docker-compose.yml).
+# Requer Docker Compose >= 2.24.4 (!reset / !override).
+services:
+  mysql:
+    container_name: !reset null
+    ports: !reset []
+  backend:
+    container_name: !reset null
+    ports: !reset []
+  frontend:
+    container_name: !reset null
+    ports: !override
+      - "127.0.0.1:${PR_FRONT_PORT:?}:80"
+  collector:
+    container_name: !reset null
