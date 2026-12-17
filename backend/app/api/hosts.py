@@ -1399,6 +1399,11 @@ def delete_host(host_id: int, db: Session = Depends(get_db), _=Depends(get_curre
     db.query(HostSoftware).filter(HostSoftware.host_id == host_id).delete()
     db.query(HostRemoteAccess).filter(HostRemoteAccess.host_id == host_id).delete()
     db.query(ScanHistory).filter(ScanHistory.host_id == host_id).delete()
+    db.query(HostPatch).filter(HostPatch.host_id == host_id).delete()
+    db.query(HostPendingUpdate).filter(HostPendingUpdate.host_id == host_id).delete()
+    db.query(HostPatchStatus).filter(HostPatchStatus.host_id == host_id).delete()
+    db.query(HostDistro).filter(HostDistro.host_id == host_id).delete()
+    # activity_log é auditoria e é preservado (hostname fica gravado na própria linha)
     db.delete(host)
     db.commit()
     return {"detail": f"Host {hostname} excluído permanentemente"}
