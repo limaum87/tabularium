@@ -76,6 +76,10 @@ class HostResponse(BaseModel):
     ip_updated_at: Optional[datetime] = None
     dns_ip: Optional[str] = None
     dns_checked_at: Optional[datetime] = None
+    # Motivo da última falha de coleta (issue #7): JSON simples — o frontend
+    # faz o parse e monta a mensagem (ver frontend/js/collect-error.js)
+    last_collect_error: Optional[str] = None
+    last_collect_error_at: Optional[datetime] = None
     network_ip: Optional[str] = None  # IP em HostNetwork (anterior à migração) — não confirmado
     updated_at: Optional[datetime] = None
 

@@ -111,7 +111,19 @@ def _safe_json(raw, context=""):
 # ---- Identidade do host remoto ----
 
 class HostIdentityError(RuntimeError):
-    """Identidade da máquina remota não confirmada — operação abortada por segurança."""
+    """Identidade da máquina remota não confirmada — operação abortada por segurança.
+
+    Carrega categoria e dados estruturados (nome pedido, IP resolvido, nome
+    encontrado) para o registro do erro de coleta por host (issue #7).
+    """
+
+    def __init__(self, message, category="identity_mismatch", requested=None,
+                 resolved_ip=None, remote_name=None):
+        super().__init__(message)
+        self.category = category
+        self.requested = requested
+        self.resolved_ip = resolved_ip
+        self.remote_name = remote_name
 
 
 def is_ip_address(name):
@@ -237,7 +249,8 @@ def _abort_if_hostname_is_ip(hostname):
     """Host cadastrado só por IP: não há nome para conferir — aborta antes de conectar."""
     if is_ip_address(hostname):
         raise HostIdentityError(
-            f"Host cadastrado só por IP ({hostname}); identidade não confirmável — operação abortada."
+            f"Host cadastrado só por IP ({hostname}); identidade não confirmável — operação abortada.",
+            category="identity_ip", requested=hostname,
         )
 
 
@@ -255,13 +268,18 @@ def require_host_identity(session, expected_hostname, target=None):
     """
     if is_ip_address(expected_hostname):
         raise HostIdentityError(
-            f"Host cadastrado só por IP ({expected_hostname}); identidade não confirmável — operação abortada."
+            f"Host cadastrado só por IP ({expected_hostname}); identidade não confirmável — operação abortada.",
+            category="identity_ip", requested=expected_hostname,
         )
 
     remote_name = _read_remote_name(session)
     if not remote_name:
+        # IP resolvido ainda ajuda o diagnóstico (DNS desatualizado/apontando
+        # para outra máquina sem nome legível) — issue #7.
+        resolved = resolve_ip(target) if target else None
         raise HostIdentityError(
-            f"Não foi possível ler o nome da máquina remota ({expected_hostname}); operação abortada."
+            f"Não foi possível ler o nome da máquina remota ({expected_hostname}); operação abortada.",
+            category="identity_unreadable", requested=expected_hostname, resolved_ip=resolved,
         )
 
     if not names_match(expected_hostname, remote_name):
@@ -272,7 +290,13 @@ def require_host_identity(session, expected_hostname, target=None):
         else:
             msg = (f"Nome {expected_hostname} responde como {remote_name} — "
                    f"registro DNS desatualizado. Operação abortada.")
-        raise HostIdentityError(msg)
+        raise HostIdentityError(
+            msg,
+            category="identity_mismatch",
+            requested=expected_hostname,
+            resolved_ip=resolved,
+            remote_name=remote_name,
+        )
     return remote_name
 
 

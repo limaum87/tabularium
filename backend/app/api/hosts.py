@@ -10,6 +10,11 @@ from app.core.database import (
     HostPatch, HostPendingUpdate, HostPatchStatus,
 )
 from app.core.security import get_current_user, get_read_principal
+from app.core.collect_errors import (
+    classify_connect_error, collect_error_secrets, record_collect_error,
+    record_identity_error, clear_collect_error, scrub_secrets,
+    should_record_connect_error,
+)
 from app.schemas.schemas import CheckinPayload, HostResponse
 from app.api.activity import log_activity
 
@@ -70,6 +75,10 @@ def checkin(body: CheckinPayload, db: Session = Depends(get_db)):
         effective_status = "online"  # está online (SSH respondeu)
     elif body.status == "winrm_unavailable":
         effective_status = "unknown"
+    elif body.status == "error":
+        # Collector falhou na coleta WinRM do host. "error" não é valor válido
+        # do ENUM host_status — gravava lixo (ou falhava em strict mode).
+        effective_status = "unknown"
     elif body.status == "offline":
         effective_status = "offline"
     else:
@@ -99,6 +108,22 @@ def checkin(body: CheckinPayload, db: Session = Depends(get_db)):
         db.flush()
 
     host_id = host.id
+
+    # ---- Erro de coleta por host (issue #7) ----
+    # Checkin com dados coletados (hardware, ou Linux com distro/discos/rede) é
+    # coleta concluída → limpa o erro anterior. "offline" é host sem ping: não
+    # grava erro e não limpa. "winrm_unavailable" (host online sem WinRM/SSH) e
+    # "error" (falha WinRM no collector, com mensagem) gravam o motivo. Payload
+    # do collector continua igual — só campos que ele já envia (status/message).
+    if body.hardware or (body.status == "linux"
+                         and (body.distro or body.disks or body.network)):
+        clear_collect_error(host)
+    elif body.status in ("winrm_unavailable", "error"):
+        category = ("winrm_unavailable" if body.status == "winrm_unavailable"
+                    else classify_connect_error(body.message or body.status))
+        record_collect_error(host, category,
+                             scrub_secrets(body.message, collect_error_secrets(db)) or body.status,
+                             source="collector")
 
     # Hardware
     if body.hardware:
@@ -524,7 +549,23 @@ def _collect_stream_linux(host_id: int, host, db: Session):
                 raise RuntimeError("SSH não respondeu ao teste")
             yield sse({"type": "step_ok", "step": "connect", "message": f"Conectado em {target} ({uname})"})
         except Exception as e:
-            yield sse({"type": "error", "step": "connect", "message": f"Falha na conexão SSH: {str(e)[:200]}"})
+            # Falha de conexão SSH na coleta manual: grava motivo no host (issue #7).
+            category = classify_connect_error(e)
+            scrubbed = scrub_secrets(str(e), collect_error_secrets(db))
+            # Host sem resposta (sem ping) não vira erro de coleta
+            record_this = should_record_connect_error(category, target)
+            if record_this:
+                # Recarrega na sessão — objeto `host` do endpoint está detached no stream
+                host_row = db.query(Host).filter(Host.id == host_id_val).first()
+                if host_row is not None:
+                    record_collect_error(host_row, category, scrubbed, source="manual")
+            log_activity(db, activity_type="manual_collect", hostname=host.hostname, host_id=host_id_val,
+                         status="error",
+                         message=f"Coleta manual: falha na conexão SSH ({category}) — {scrubbed[:150]}",
+                         details={"requested": target, "reason": category, "recorded": record_this},
+                         source="manual")
+            db.commit()
+            yield sse({"type": "error", "step": "connect", "message": f"Falha na conexão SSH: {scrubbed[:200]}"})
             yield sse({"type": "done", "success": False, "message": "Falha na conexão SSH"})
             return
 
@@ -573,6 +614,10 @@ def _collect_stream_linux(host_id: int, host, db: Session):
         now = datetime.utcnow()
         total_success = 0
         total_fail = 0
+        # Issue #7: o erro anterior só é limpo no fim, se a coleta SSH inteira
+        # der certo; falhas nos blocos depois da conexão são gravadas no DONE.
+        failed_steps = []
+        first_error = None
 
         # ---- DISTRO ----
         yield sse({"type": "step", "step": "distro", "message": "🐧 Coletando distribuição..."})
@@ -605,6 +650,8 @@ def _collect_stream_linux(host_id: int, host, db: Session):
         except Exception as e:
             db.rollback()
             yield sse({"type": "step_fail", "step": "distro", "message": f"✗ Falha: {str(e)[:100]}"})
+            failed_steps.append("distro")
+            first_error = first_error or e
             total_fail += 1
 
         # ---- HARDWARE ----
@@ -640,6 +687,8 @@ def _collect_stream_linux(host_id: int, host, db: Session):
         except Exception as e:
             db.rollback()
             yield sse({"type": "step_fail", "step": "hardware", "message": f"✗ Falha: {str(e)[:100]}"})
+            failed_steps.append("hardware")
+            first_error = first_error or e
             total_fail += 1
 
         # ---- DISCOS ----
@@ -658,6 +707,8 @@ def _collect_stream_linux(host_id: int, host, db: Session):
         except Exception as e:
             db.rollback()
             yield sse({"type": "step_fail", "step": "disks", "message": f"✗ Falha: {str(e)[:100]}"})
+            failed_steps.append("disks")
+            first_error = first_error or e
             total_fail += 1
 
         # ---- REDE ----
@@ -676,6 +727,8 @@ def _collect_stream_linux(host_id: int, host, db: Session):
         except Exception as e:
             db.rollback()
             yield sse({"type": "step_fail", "step": "network", "message": f"✗ Falha: {str(e)[:100]}"})
+            failed_steps.append("network")
+            first_error = first_error or e
             total_fail += 1
 
         # ---- SOFTWARE ----
@@ -693,12 +746,27 @@ def _collect_stream_linux(host_id: int, host, db: Session):
         except Exception as e:
             db.rollback()
             yield sse({"type": "step_fail", "step": "software", "message": f"✗ Falha: {str(e)[:100]}"})
+            failed_steps.append("software")
+            first_error = first_error or e
             total_fail += 1
 
         # ---- DONE ----
         client.close()
 
         db.add(ScanHistory(host_id=host_id_val, hostname=host.hostname, status="success", started_at=now, finished_at=datetime.utcnow()))
+
+        # Erro de coleta (issue #7): limpa só com a coleta inteira OK; se algum
+        # bloco SSH falhou depois de conectar, grava o motivo.
+        host_end = db.query(Host).filter(Host.id == host_id_val).first()
+        if host_end is not None:
+            if total_fail == 0:
+                clear_collect_error(host_end)
+            else:
+                err_msg = (f"Falha na coleta após conectar: {total_fail} bloco(s) falharam "
+                           f"({', '.join(failed_steps)}): {first_error or ''}")
+                record_collect_error(host_end, classify_connect_error(first_error),
+                                     scrub_secrets(err_msg, collect_error_secrets(db)), source="manual")
+
         log_activity(db,
             activity_type="manual_collect",
             hostname=host.hostname,
@@ -747,6 +815,11 @@ def _collect_stream_winrm(host_id: int, host, db: Session):
         # Host cadastrado só por IP: identidade não confirmável — nem conecta
         if is_ip_address(host.hostname):
             msg = f"{host.hostname} — host cadastrado só por IP; identidade não confirmável. Coleta bloqueada."
+            # Recarrega na sessão: o generator do SSE roda depois que o request
+            # original fechou a sessão — o objeto `host` está detached.
+            host_row = db.query(Host).filter(Host.id == host_id_val).first()
+            if host_row is not None:
+                record_collect_error(host_row, "identity_ip", msg, source="manual", requested=host.hostname)
             log_activity(db, activity_type="manual_collect", hostname=host.hostname, host_id=host_id_val,
                          status="error", message=f"Coleta manual: {msg}",
                          details={"requested": host.hostname, "reason": "hostname_is_ip"},
@@ -769,6 +842,10 @@ def _collect_stream_winrm(host_id: int, host, db: Session):
             require_host_identity(session, host.hostname, target)
             yield sse({"type": "step_ok", "step": "connect", "message": f"Conectado em {target}"})
         except HostIdentityError as e:
+            # Recarrega na sessão — objeto `host` do endpoint está detached no stream
+            host_row = db.query(Host).filter(Host.id == host_id_val).first()
+            if host_row is not None:
+                record_identity_error(host_row, e, source="manual")
             log_activity(db, activity_type="manual_collect", hostname=host.hostname, host_id=host_id_val,
                          status="error", message=f"Coleta manual: {str(e)}",
                          details={"requested": host.hostname, "reason": "identity_not_confirmed"},
@@ -778,7 +855,23 @@ def _collect_stream_winrm(host_id: int, host, db: Session):
             yield sse({"type": "done", "success": False, "message": "Coleta abortada: identidade não confirmada"})
             return
         except Exception as e:
-            yield sse({"type": "error", "step": "connect", "message": f"Falha na conexão: {str(e)[:200]}"})
+            # Falha de conexão WinRM na coleta manual: grava motivo no host (issue #7).
+            category = classify_connect_error(e)
+            scrubbed = scrub_secrets(str(e), collect_error_secrets(db))
+            # Host sem resposta (sem ping) não vira erro de coleta
+            record_this = should_record_connect_error(category, target)
+            if record_this:
+                # Recarrega na sessão — objeto `host` do endpoint está detached no stream
+                host_row = db.query(Host).filter(Host.id == host_id_val).first()
+                if host_row is not None:
+                    record_collect_error(host_row, category, scrubbed, source="manual")
+            log_activity(db, activity_type="manual_collect", hostname=host.hostname, host_id=host_id_val,
+                         status="error",
+                         message=f"Coleta manual: falha na conexão WinRM ({category}) — {scrubbed[:150]}",
+                         details={"requested": target, "reason": category, "recorded": record_this},
+                         source="manual")
+            db.commit()
+            yield sse({"type": "error", "step": "connect", "message": f"Falha na conexão: {scrubbed[:200]}"})
             yield sse({"type": "done", "success": False, "message": "Falha na conexão"})
             return
 
@@ -796,6 +889,11 @@ def _collect_stream_winrm(host_id: int, host, db: Session):
         now = datetime.utcnow()
         total_success = 0
         total_fail = 0
+        # Issue #7: o erro anterior só é limpo no fim, se a coleta inteira der
+        # certo; falhas nos blocos depois da conexão são gravadas no DONE.
+        failed_steps = []
+        first_error = None
+        identity_recorded = False
 
         # ---- HARDWARE ----
         yield sse({"type": "step", "step": "hardware", "message": "📡 Coletando hardware..."})
@@ -829,6 +927,8 @@ def _collect_stream_winrm(host_id: int, host, db: Session):
                 yield sse({"type": "step_warn", "step": "hardware", "message": "⚠ Hardware retornou vazio"})
         except Exception as e:
             yield sse({"type": "step_fail", "step": "hardware", "message": f"✗ Falha: {str(e)[:100]}"})
+            failed_steps.append("hardware")
+            first_error = first_error or e
             total_fail += 1
 
         # ---- DISCOS ----
@@ -846,6 +946,8 @@ def _collect_stream_winrm(host_id: int, host, db: Session):
             total_success += 1
         except Exception as e:
             yield sse({"type": "step_fail", "step": "disks", "message": f"✗ Falha: {str(e)[:100]}"})
+            failed_steps.append("disks")
+            first_error = first_error or e
             total_fail += 1
 
         # ---- REDE ----
@@ -865,6 +967,8 @@ def _collect_stream_winrm(host_id: int, host, db: Session):
         except Exception as e:
             db.rollback()
             yield sse({"type": "step_fail", "step": "network", "message": f"✗ Falha: {str(e)[:100]}"})
+            failed_steps.append("network")
+            first_error = first_error or e
             total_fail += 1
 
         # ---- IP CONFIRMADO ----
@@ -890,6 +994,7 @@ def _collect_stream_winrm(host_id: int, host, db: Session):
             # (registros A múltiplos/DNS mudando podem levar a outra máquina).
             require_host_identity(lic_session, host.hostname, target)
             licenses = []
+            license_failures = []
             for ps_func, label in [(_ps_windows_license, "windows"), (_ps_office_license, "office")]:
                 try:
                     raw = _run_ps_with_timeout(lic_session, ps_func(), label=f"license-{label}", timeout_sec=20)
@@ -901,18 +1006,41 @@ def _collect_stream_winrm(host_id: int, host, db: Session):
                             licenses.append(parsed)
                     yield sse({"type": "step_progress", "step": "licenses", "message": f"  ✓ licença {label} OK"})
                 except TimeoutError as te:
+                    license_failures.append(label)
+                    first_error = first_error or te
                     yield sse({"type": "step_progress", "step": "licenses", "message": f"  ⏱ licença {label}: timeout"})
                 except Exception as ee:
+                    license_failures.append(label)
+                    first_error = first_error or ee
                     yield sse({"type": "step_progress", "step": "licenses", "message": f"  ⚠ licença {label}: {str(ee)[:60]}"})
             db.query(HostLicense).filter(HostLicense.host_id == host_id_val).delete()
             for lic in licenses:
                 db.add(HostLicense(host_id=host_id_val, product=lic.get("product", "windows"), edition=lic.get("edition"), version=lic.get("version"), channel=lic.get("channel"), license_status=lic.get("license_status"), partial_product_key=lic.get("partial_product_key"), oem_key_found=lic.get("oem_key_found"), click_to_run=lic.get("click_to_run"), detection_method=lic.get("detection_method"), updated_at=now))
             db.commit()
             lic_summary = ", ".join(f"{l.get('product','?')}={l.get('license_status','?')}" for l in licenses)
-            yield sse({"type": "step_ok", "step": "licenses", "message": f"✓ {len(licenses)} licença(s): {lic_summary}"})
-            total_success += 1
+            if license_failures:
+                failed_steps.append("licenses")
+                total_fail += 1
+                yield sse({"type": "step_fail", "step": "licenses", "message": f"✗ Falha nas licenças: {', '.join(license_failures)}"})
+            else:
+                yield sse({"type": "step_ok", "step": "licenses", "message": f"✓ {len(licenses)} licença(s): {lic_summary}"})
+                total_success += 1
+        except HostIdentityError as e:
+            # Segunda sessão (licenças) caiu em outra máquina: identidade
+            # divergente é o motivo do erro, não "erro inesperado" (issue #7).
+            host_row = db.query(Host).filter(Host.id == host_id_val).first()
+            if host_row is not None:
+                record_identity_error(host_row, e, source="manual")
+                identity_recorded = True
+            db.commit()
+            yield sse({"type": "step_fail", "step": "licenses", "message": f"✗ Identidade não confirmada: {str(e)[:100]}"})
+            failed_steps.append("licenses")
+            first_error = first_error or e
+            total_fail += 1
         except Exception as e:
             yield sse({"type": "step_fail", "step": "licenses", "message": f"✗ Falha: {str(e)[:100]}"})
+            failed_steps.append("licenses")
+            first_error = first_error or e
             total_fail += 1
 
         # ---- SOFTWARE ----
@@ -929,6 +1057,8 @@ def _collect_stream_winrm(host_id: int, host, db: Session):
             total_success += 1
         except Exception as e:
             yield sse({"type": "step_fail", "step": "software", "message": f"✗ Falha: {str(e)[:100]}"})
+            failed_steps.append("software")
+            first_error = first_error or e
             total_fail += 1
 
         # ---- ACESSO REMOTO (AnyDesk + UltraVNC separados) ----
@@ -982,11 +1112,26 @@ def _collect_stream_winrm(host_id: int, host, db: Session):
             total_success += 1
         except Exception as e:
             yield sse({"type": "step_fail", "step": "remote_access", "message": f"✗ Falha: {str(e)[:100]}"})
+            failed_steps.append("remote_access")
+            first_error = first_error or e
             total_fail += 1
 
         # ---- DONE ----
         # Scan history
         db.add(ScanHistory(host_id=host_id_val, hostname=host.hostname, status="success", started_at=now, finished_at=datetime.utcnow()))
+
+        # Erro de coleta (issue #7): limpa só com a coleta inteira OK; se algum
+        # bloco falhou depois de conectar, grava o motivo (a menos que a
+        # identidade já tenha sido registrada na segunda sessão).
+        host_end = db.query(Host).filter(Host.id == host_id_val).first()
+        if host_end is not None:
+            if total_fail == 0:
+                clear_collect_error(host_end)
+            elif not identity_recorded:
+                err_msg = (f"Falha na coleta após conectar: {total_fail} bloco(s) falharam "
+                           f"({', '.join(failed_steps)}): {first_error or ''}")
+                record_collect_error(host_end, classify_connect_error(first_error),
+                                     scrub_secrets(err_msg, collect_error_secrets(db)), source="manual")
 
         # Activity log
         log_activity(db,

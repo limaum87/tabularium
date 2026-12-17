@@ -67,6 +67,10 @@ class Host(Base):
     # O que o DNS diz sobre o hostname (ping sweep / testar ping) — só registro, não confirma identidade
     dns_ip = Column(String(45), nullable=True)
     dns_checked_at = Column(DateTime, nullable=True)
+    # Motivo da última falha de coleta (issue #7): JSON simples com categoria e
+    # detalhes (ver app/core/collect_errors.py); None = última coleta OK.
+    last_collect_error = Column(Text, nullable=True)
+    last_collect_error_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 

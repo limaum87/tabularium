@@ -111,6 +111,7 @@
 
     <script src="/js/auth.js"></script>
     <script src="/js/layout.js"></script>
+    <script src="/js/collect-error.js"></script>
     <script>
         checkAuth();
         loadLayout('hosts');
@@ -169,6 +170,28 @@
                     </div>
                 </div>`;
 
+            // Último erro de coleta (issue #7): motivo + data. Todo texto vindo
+            // do host/erro é não confiável — esc() em qualquer interpolação.
+            const cErr = parseCollectError(h.last_collect_error);
+            const cErrMsg = cErr ? collectErrorMessage(cErr) : '';
+            const cErrDetail = (cErr && cErr.message && cErr.message !== cErrMsg) ? cErr.message : '';
+            const collectErrorPanel = cErr ? `
+                <div class="panel animate-in" style="margin-bottom:20px;border-left:3px solid var(--warning);">
+                    <div class="panel-header">
+                        <span class="panel-title">⚠ Último erro de coleta</span>
+                    </div>
+                    <div class="panel-body">
+                        <table class="data-table">
+                            <tbody>
+                                <tr><td style="${infoCell}">Motivo</td><td style="color:var(--warning);">${esc(cErrMsg)}</td></tr>
+                                ${cErrDetail ? `<tr><td style="color:var(--text-muted);font-size:12px;text-transform:uppercase;letter-spacing:0.08em;">Detalhe técnico</td><td class="mono" style="word-break:break-all;">${esc(cErrDetail)}</td></tr>` : ''}
+                                <tr><td style="color:var(--text-muted);font-size:12px;text-transform:uppercase;letter-spacing:0.08em;">Quando</td><td class="mono">${h.last_collect_error_at ? new Date(h.last_collect_error_at).toLocaleString('pt-BR') : '—'}</td></tr>
+                            </tbody>
+                        </table>
+                        <div style="margin-top:10px;font-size:11px;color:var(--text-muted);font-family:var(--font-mono);">Uma coleta concluída com sucesso limpa este erro automaticamente.</div>
+                    </div>
+                </div>` : '';
+
             mainContent.innerHTML = `
             <div class="page-header">
                 <div style="display:flex;align-items:center;gap:16px;">
@@ -190,6 +213,7 @@
             </div>
             <div class="page-body">
                 ${ipPanel}
+                ${collectErrorPanel}
 
                 <!-- Hardware -->
                 <div class="panel animate-in" style="margin-bottom:20px;">
