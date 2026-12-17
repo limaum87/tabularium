@@ -290,6 +290,7 @@
 
     <script src="/js/auth.js"></script>
     <script src="/js/layout.js"></script>
+    <script src="/js/collect-error.js"></script>
     <script>
         checkAuth();
         loadLayout('hosts');
@@ -391,13 +392,18 @@
                     const ipWarn = (currentIp && h.dns_ip && currentIp !== h.dns_ip)
                         ? `<span class="badge-status badge-warning" style="margin-left:8px;" title="${ipUnconfirmed ? 'IP registrado' : 'IP gravado'} ${esc(currentIp)} (${ipUnconfirmed ? 'não confirmado' : 'confirmado na coleta'}) difere do DNS atual (${esc(h.dns_ip)})">⚠ IP divergente</span>`
                         : '';
+                    // Último erro de coleta (issue #7) — texto do host remoto nunca é confiável
+                    const cErr = parseCollectError(h.last_collect_error);
+                    const collectErrBadge = cErr
+                        ? `<span class="badge-status badge-warning" style="margin-left:8px;" title="${esc(collectErrorMessage(cErr))}">⚠ Erro de coleta</span>`
+                        : '';
                     const riskBadge = risk === undefined || risk === null ? '<span class="badge-status badge-muted" title="Nunca escaneado">—</span>'
                         : risk >= 7 ? `<span class="badge-status badge-danger" title="Risk score ${risk}">🛡 ALTO</span>`
                         : risk >= 4 ? `<span class="badge-status badge-warning" title="Risk score ${risk}">🛡 MÉDIO</span>`
                         : risk > 0 ? `<span class="badge-status badge-success" title="Risk score ${risk}">🛡 BAIXO</span>`
                         : '<span class="badge-status badge-success" title="Sem CVEs expostas">🛡 OK</span>';
                     tbody.innerHTML += `<tr id="row-${h.id}">
-                        <td class="mono">${esc(h.hostname)}${ipWarn}</td>
+                        <td class="mono">${esc(h.hostname)}${ipWarn}${collectErrBadge}</td>
                         <td><span style="font-size:11px;" title="${soLabel}">${soIcon}</span></td>
                         <td>${riskBadge}</td>
                         <td><span class="badge-status ${pingBadge}">📡 ${h.ping_status || '?'}</span></td>
