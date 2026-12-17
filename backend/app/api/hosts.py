@@ -9,7 +9,7 @@ from app.core.database import (
     HostLicense, HostSoftware, HostRemoteAccess, ScanHistory, HostDistro,
     HostPatch, HostPendingUpdate, HostPatchStatus,
 )
-from app.core.security import get_current_user, get_read_principal
+from app.core.security import get_current_user, get_read_principal, require_collector_token
 from app.core.collect_errors import (
     classify_connect_error, collect_error_secrets, record_collect_error,
     record_identity_error, clear_collect_error, scrub_secrets,
@@ -45,8 +45,11 @@ def _auto_legacy_check(db: Session):
 # ---- Checkin (collector) ----
 
 @router.post("/checkin")
-def checkin(body: CheckinPayload, db: Session = Depends(get_db)):
-    """Recebe dados do collector e atualiza o banco."""
+def checkin(body: CheckinPayload, db: Session = Depends(get_db), _=Depends(require_collector_token)):
+    """Recebe dados do collector e atualiza o banco.
+
+    Exige `Authorization: Bearer <COLLECTOR_API_TOKEN>` (issue #13).
+    """
     # Busca ou cria host
     host = db.query(Host).filter(Host.hostname == body.hostname).first()
     now = datetime.utcnow()
