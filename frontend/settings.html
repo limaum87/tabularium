@@ -81,7 +81,7 @@
                             </div>
                             <div>
                                 <label class="form-label-dark">Ignorar contas sem logon há mais de (dias)</label>
-                                <input type="number" min="0" step="1" class="form-control-dark" id="ad-stale-days" placeholder="90">
+                                <input type="number" min="0" max="36500" step="1" class="form-control-dark" id="ad-stale-days" placeholder="90">
                                 <div style="font-size:11px;color:var(--text-muted);margin-top:4px;">0 desliga o filtro por data. Contas desativadas são sempre ignoradas.</div>
                             </div>
                         </div>
@@ -440,11 +440,11 @@
             const ous_raw = document.getElementById('ad-ous').value;
             const ou_list = ous_raw ? ous_raw.split(';').map(s => s.trim()).filter(Boolean) : [];
 
-            // ad.stale_days (issue #10): inteiro >= 0; vazio usa o default 90
+            // ad.stale_days (issue #10): inteiro de 0 a 36500; vazio usa o default 90
             const staleRaw = document.getElementById('ad-stale-days').value.trim();
             const staleDays = staleRaw === '' ? 90 : Number(staleRaw);
-            if (!Number.isInteger(staleDays) || staleDays < 0) {
-                alertBox('ldap-result', false, '✗ Ignorar contas sem logon: informe um número inteiro maior ou igual a 0');
+            if (!Number.isInteger(staleDays) || staleDays < 0 || staleDays > 36500) {
+                alertBox('ldap-result', false, '✗ Ignorar contas sem logon: informe um número inteiro entre 0 e 36500');
                 btn.disabled = false;
                 btn.textContent = 'Salvar & Testar Conexão';
                 return;

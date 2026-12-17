@@ -19,6 +19,7 @@ from app.api import discovery
 from app.core.ad_discovery import search_ad_computers
 from app.core.ad_filter import (
     DEFAULT_STALE_DAYS,
+    MAX_STALE_DAYS,
     REASON_DISABLED,
     REASON_STALE,
     UAC_ACCOUNTDISABLE,
@@ -79,9 +80,16 @@ class StaleDaysParsingTests(unittest.TestCase):
         self.assertEqual(parse_stale_days_strict("0"), 0)
         self.assertEqual(parse_stale_days_strict(90), 90)
         self.assertEqual(parse_stale_days_strict(" 180 "), 180)
+        self.assertEqual(parse_stale_days_strict(MAX_STALE_DAYS), MAX_STALE_DAYS)
+        self.assertEqual(parse_stale_days_strict(str(MAX_STALE_DAYS)), MAX_STALE_DAYS)
 
     def test_strict_rejects_invalid(self):
         for value in (None, "", "abc", "1.5", "90d", -1, "-5", True, False, "NaN"):
+            with self.subTest(value=value):
+                self.assertIsNone(parse_stale_days_strict(value))
+
+    def test_strict_rejects_above_upper_bound(self):
+        for value in (MAX_STALE_DAYS + 1, str(MAX_STALE_DAYS + 1), 10**9, "1000000000"):
             with self.subTest(value=value):
                 self.assertIsNone(parse_stale_days_strict(value))
 
@@ -92,6 +100,12 @@ class StaleDaysParsingTests(unittest.TestCase):
         self.assertEqual(parse_stale_days(0), 0)
         self.assertEqual(parse_stale_days("0"), 0)
         self.assertEqual(parse_stale_days("30"), 30)
+
+    def test_read_clamps_value_above_upper_bound(self):
+        # config já salva fora da faixa não quebra a descoberta nem vira default
+        for value in (MAX_STALE_DAYS + 1, 10**9, "1000000000"):
+            with self.subTest(value=value):
+                self.assertEqual(parse_stale_days(value), MAX_STALE_DAYS)
 
 
 class UserAccountControlTests(unittest.TestCase):
@@ -131,6 +145,15 @@ class FiletimeTests(unittest.TestCase):
         self.assertEqual(filetime_to_datetime(naive), naive)
         aware = datetime(2024, 3, 4, 5, 6, 7, tzinfo=timezone(timedelta(hours=-3)))
         self.assertEqual(filetime_to_datetime(aware), datetime(2024, 3, 4, 8, 6, 7))
+
+    def test_filetime_zero_as_datetime_sentinel_is_unknown(self):
+        # ldap3 com schema AD converte FILETIME 0 em datetime(1601,1,1,UTC)
+        self.assertIsNone(filetime_to_datetime(datetime(1601, 1, 1)))
+        self.assertIsNone(filetime_to_datetime(datetime(1601, 1, 1, tzinfo=timezone.utc)))
+        # qualquer instante UTC até a época do FILETIME também é "sem data"
+        self.assertIsNone(
+            filetime_to_datetime(datetime(1601, 1, 1, 0, 0, tzinfo=timezone(timedelta(hours=3))))
+        )
 
     def test_absurd_filetime_does_not_raise(self):
         self.assertIsNone(filetime_to_datetime(10**25))
@@ -182,6 +205,27 @@ class ClassifyAccountTests(unittest.TestCase):
                 self.assertFalse(decision["ignore"])
                 self.assertIsNone(decision["reason"])
                 self.assertIsNone(decision["days_since_logon"])
+
+    def test_zero_sentinel_as_datetime_is_not_filtered(self):
+        sentinel_utc = datetime(1601, 1, 1, tzinfo=timezone.utc)
+        decision = self.classify(4096, sentinel_utc, 90)
+        self.assertFalse(decision["ignore"])
+        self.assertIsNone(decision["days_since_logon"])
+        # UAC 0x2 continua sendo ignorado independentemente do timestamp
+        disabled = self.classify(4098, sentinel_utc, 90)
+        self.assertTrue(disabled["ignore"])
+        self.assertEqual(disabled["reason"], REASON_DISABLED)
+        disabled_zero = self.classify(4098, sentinel_utc, 0)
+        self.assertTrue(disabled_zero["ignore"])
+        self.assertEqual(disabled_zero["reason"], REASON_DISABLED)
+
+    def test_huge_limit_does_not_overflow(self):
+        # ad.stale_days gigante (config antiga) não pode estourar timedelta
+        decision = self.classify(4096, dt_to_filetime(NOW - timedelta(days=500)), 10**9)
+        self.assertFalse(decision["ignore"])
+        self.assertEqual(decision["days_since_logon"], 500)
+        decision = self.classify(4096, dt_to_filetime(NOW - timedelta(days=500)), MAX_STALE_DAYS)
+        self.assertFalse(decision["ignore"])
 
     def test_missing_uac_is_not_treated_as_disabled(self):
         decision = self.classify(None, dt_to_filetime(NOW - timedelta(days=5)), 90)
@@ -392,11 +436,184 @@ class DiscoveryRouteTests(unittest.TestCase):
         self.assertEqual(response["stale_days"], 0)
         self.assertEqual(response["skipped_count"], 0)
 
+    def test_huge_stale_days_already_saved_does_not_break_discovery(self):
+        entries = [
+            FakeEntry(
+                "CN=PC-ANTIGO,DC=empresa,DC=local",
+                dNSHostName="pc-antigo.empresa.local",
+                operatingSystem="Windows 7",
+                userAccountControl=4096,
+                lastLogonTimeStamp=dt_to_filetime(datetime.utcnow() - timedelta(days=500)),
+            ),
+        ]
+        response, _ = self.run_route(entries, stale_days=1000000000)
+        self.assertEqual([h["hostname"] for h in response["hosts"]], ["PC-ANTIGO"])
+        self.assertEqual(response["stale_days"], MAX_STALE_DAYS)
+        self.assertEqual(response["skipped_count"], 0)
+
     def test_unconfigured_ad_still_fails_gracefully(self):
         with self.assertRaises(Exception) as ctx:
             discovery.run_discovery(db=self.db, _={"role": "admin"})
         self.assertEqual(getattr(ctx.exception, "status_code", None), 400)
         self.assertIn("Configure o AD", getattr(ctx.exception, "detail", ""))
+
+
+class StaleDaysSettingValidationTests(unittest.TestCase):
+    """Validação do PUT /api/settings para ad.stale_days (issue #10)."""
+
+    def setUp(self):
+        from app.api import settings as settings_api
+
+        self.settings_api = settings_api
+        engine = create_engine(
+            "sqlite:///:memory:", poolclass=StaticPool,
+            connect_args={"check_same_thread": False},
+        )
+        self.addCleanup(engine.dispose)
+        Base.metadata.create_all(engine)
+        sessions = sessionmaker(bind=engine, expire_on_commit=False)
+        db = sessions()
+        self.addCleanup(db.close)
+        self.db = db
+
+    def put(self, *values):
+        body = self.settings_api.SettingsBatch(
+            settings=[
+                self.settings_api.SettingInput(key="stale_days", value=v, category="ad")
+                for v in values
+            ]
+        )
+        return self.settings_api.save_settings(body=body, db=self.db, _={"role": "admin"})
+
+    def stored(self):
+        self.db.expire_all()
+        return self.db.query(Setting).filter(Setting.key == "stale_days").all()
+
+    def test_accepts_range_and_normalizes(self):
+        for raw, expected in (("45", "45"), ("0", "0"), (" 120 ", "120"),
+                              (str(MAX_STALE_DAYS), str(MAX_STALE_DAYS))):
+            with self.subTest(raw=raw):
+                self.put(raw)
+                rows = self.stored()
+                self.assertEqual([r.value for r in rows], [expected])
+                self.assertEqual(rows[0].category, "ad")
+
+    def test_rejects_out_of_range_and_invalid_without_saving(self):
+        for raw in ("-1", "abc", "1.5", "", "36501", "1000000000", "999999999999"):
+            with self.subTest(raw=raw):
+                with self.assertRaises(self.settings_api.HTTPException) as ctx:
+                    self.put(raw)
+                self.assertEqual(ctx.exception.status_code, 422)
+                self.assertIn("ad.stale_days", ctx.exception.detail)
+                self.assertEqual(self.stored(), [])
+
+    def test_invalid_batch_does_not_partially_write(self):
+        with self.assertRaises(self.settings_api.HTTPException):
+            self.put("30", "1000000000")
+        self.assertEqual(self.stored(), [])
+
+
+class RealLdap3ConversionTests(unittest.TestCase):
+    """Conversão real de atributos do ldap3 (schema AD offline + MOCK_SYNC).
+
+    Sem rede: o ldap3 valida/converte os atributos com o schema
+    OFFLINE_AD_2012_R2, que é o que transforma FILETIME 0 em
+    datetime(1601,1,1,UTC). Os FakeEntry acima não exercitam essa conversão.
+    """
+
+    BASE_DN = "DC=empresa,DC=local"
+    SEARCH_FILTER = "(objectClass=computer)"
+
+    def build_connection(self):
+        try:
+            from ldap3 import Server, Connection, MOCK_SYNC, OFFLINE_AD_2012_R2
+        except ImportError:
+            self.skipTest("ldap3 não instalado")
+
+        server = Server("dc01.empresa.local", get_info=OFFLINE_AD_2012_R2)
+        conn = Connection(
+            server, client_strategy=MOCK_SYNC,
+            user="CN=tabularium,DC=empresa,DC=local", password="probe-only",
+        )
+
+        def add(cn, host, uac, timestamp=None):
+            attrs = {
+                "objectClass": [
+                    "top", "person", "organizationalPerson", "user", "computer",
+                ],
+                "cn": cn,
+                "sAMAccountName": cn + "$",
+                "userAccountControl": uac,
+            }
+            if host:
+                attrs["dNSHostName"] = host
+            if timestamp is not None:
+                attrs["lastLogonTimeStamp"] = timestamp
+            conn.strategy.add_entry(f"CN={cn},{self.BASE_DN}", attrs)
+
+        add("PC-ZERO", "pc-zero.empresa.local", 4096, "0")
+        add("PC-DESATIVADO-ZERO", "pc-desativado-zero.empresa.local", 4098, "0")
+        add(
+            "PC-DESATIVADO-RECENTE", "pc-desativado-recente.empresa.local", 4098,
+            str(dt_to_filetime(NOW - timedelta(days=1))),
+        )
+        add(
+            "PC-OBSOLETO", "pc-obsoleto.empresa.local", 4096,
+            str(dt_to_filetime(NOW - timedelta(days=500))),
+        )
+        add(
+            "PC-RECENTE", "pc-recente.empresa.local", 4096,
+            str(dt_to_filetime(NOW - timedelta(days=2))),
+        )
+        add("PC-SEM-TS", "pc-sem-ts.empresa.local", 4096)
+        conn.bind()
+        return conn
+
+    def test_real_ldap3_zero_filetime_is_not_treated_as_stale(self):
+        conn = self.build_connection()
+        hosts, skipped = search_ad_computers(
+            conn, [self.BASE_DN], self.SEARCH_FILTER, 90, now=NOW
+        )
+
+        # premissa: o ldap3 com schema AD não devolve o 0 como inteiro zero,
+        # e sim o sentinela datetime(1601,1,1,UTC) (ou algo equivalente)
+        zero_entry = next(e for e in conn.entries if e.entry_dn.startswith("CN=PC-ZERO,"))
+        raw = zero_entry.lastLogonTimeStamp.value
+        self.assertTrue(
+            raw is None or raw == 0 or str(raw).startswith("1601-01-01"),
+            f"conversão inesperada do ldap3 para FILETIME 0: {raw!r}",
+        )
+
+        hostnames = [h["hostname"] for h in hosts]
+        self.assertEqual(
+            sorted(hostnames),
+            ["PC-RECENTE", "PC-SEM-TS", "PC-ZERO"],
+        )
+        self.assertNotIn("PC-OBSOLETO", hostnames)
+        self.assertNotIn("PC-DESATIVADO-ZERO", hostnames)
+        self.assertNotIn("PC-DESATIVADO-RECENTE", hostnames)
+
+        self.assertEqual(skipped["stale"], 1)
+        self.assertEqual(skipped["disabled"], 2)
+        reasons = {i["hostname"]: i["reason"] for i in skipped["items"]}
+        self.assertEqual(reasons, {
+            "PC-OBSOLETO": REASON_STALE,
+            "PC-DESATIVADO-ZERO": REASON_DISABLED,
+            "PC-DESATIVADO-RECENTE": REASON_DISABLED,
+        })
+
+    def test_real_ldap3_limit_zero_still_ignores_disabled(self):
+        conn = self.build_connection()
+        hosts, skipped = search_ad_computers(
+            conn, [self.BASE_DN], self.SEARCH_FILTER, 0, now=NOW
+        )
+        hostnames = [h["hostname"] for h in hosts]
+        self.assertIn("PC-OBSOLETO", hostnames)
+        self.assertIn("PC-ZERO", hostnames)
+        self.assertNotIn("PC-DESATIVADO-ZERO", hostnames)
+        self.assertNotIn("PC-DESATIVADO-RECENTE", hostnames)
+        self.assertEqual(skipped["disabled"], 2)
+        self.assertEqual(skipped["stale"], 0)
 
 
 class AutoDiscoveryTests(unittest.TestCase):

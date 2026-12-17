@@ -11,6 +11,9 @@ conta de computador e decide se ela deve ser ignorada:
 Conta sem `lastLogonTimeStamp` (ausente, 0 ou "<never>") não é filtrada por
 data: o AD só preenche o atributo depois do primeiro logon, e uma conta recém
 criada (ou recém-promovida a DC) não pode ser descartada por falta de dado.
+Atenção ao sentinela: com o schema do AD carregado, o ldap3 converte FILETIME
+`0` em `datetime(1601, 1, 1, tzinfo=UTC)` — essa data também é tratada como
+"sem logon conhecido", do mesmo jeito que o 0 inteiro/string.
 Conta cujo `userAccountControl` não pôde ser lido também não é descartada.
 
 `lastLogonTimeStamp` replica com atraso de até ~14 dias, por isso o limite
@@ -31,6 +34,13 @@ FILETIME_TICKS_PER_SECOND = 10_000_000  # 100 ns
 SETTING_KEY_STALE_DAYS = "stale_days"
 SETTING_CATEGORY_AD = "ad"
 DEFAULT_STALE_DAYS = 90
+# Teto sanitário para ad.stale_days (~100 anos). Acima disso o valor é rejeitado
+# na escrita (422) e limitado na leitura, para nunca estourar aritmética de data.
+MAX_STALE_DAYS = 36500
+
+# Sentinela do FILETIME zero (1601-01-01 UTC), inclusive como datetime devolvido
+# pelo ldap3 quando o schema do AD está carregado.
+FILETIME_ZERO_DATETIME = datetime(1601, 1, 1)
 
 REASON_DISABLED = "disabled"
 REASON_STALE = "stale"
@@ -41,29 +51,41 @@ _INT_RE = re.compile(r"^-?\d+$")
 def parse_stale_days_strict(value):
     """Interpreta `ad.stale_days` para validação/salvamento.
 
-    Aceita inteiro >= 0 (int ou string numérica, sem espaços internos).
-    Devolve o int normalizado ou None quando inválido (negativo, decimal,
-    texto vazio ou não numérico). 0 desliga o filtro por data.
+    Aceita inteiro entre 0 e MAX_STALE_DAYS (int ou string numérica, sem
+    espaços internos). Devolve o int normalizado ou None quando inválido
+    (negativo, decimal, acima do teto, vazio ou não numérico). 0 desliga o
+    filtro por data.
     """
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, int):
-        return value if value >= 0 else None
+        return value if 0 <= value <= MAX_STALE_DAYS else None
     text = str(value).strip()
     if not text or not _INT_RE.match(text):
         return None
     parsed = int(text)
-    return parsed if parsed >= 0 else None
+    return parsed if 0 <= parsed <= MAX_STALE_DAYS else None
 
 
 def parse_stale_days(value, default=DEFAULT_STALE_DAYS):
     """Interpreta `ad.stale_days` na leitura (descoberta).
 
     Ausente/inválido/negativo cai no default (90); 0 é preservado (filtro
-    por data desligado). Mesma regra de normalização do salvamento.
+    por data desligado). Valor já salvo acima de MAX_STALE_DAYS é limitado ao
+    teto (mantendo a intenção de "quase nunca obsoleto" sem risco de overflow).
     """
-    parsed = parse_stale_days_strict(value)
-    return default if parsed is None else parsed
+    if value is None or isinstance(value, bool):
+        return default
+    if isinstance(value, int):
+        parsed = value
+    else:
+        text = str(value).strip()
+        if not text or not _INT_RE.match(text):
+            return default
+        parsed = int(text)
+    if parsed < 0:
+        return default
+    return min(parsed, MAX_STALE_DAYS)
 
 
 def parse_uac(value):
@@ -104,6 +126,10 @@ def filetime_to_datetime(value):
     if isinstance(value, datetime):
         if value.tzinfo is not None:
             value = value.astimezone(timezone.utc).replace(tzinfo=None)
+        # ldap3 com schema AD converte FILETIME 0 em datetime(1601,1,1,UTC):
+        # é o sentinela de "sem logon", não uma data real.
+        if value <= FILETIME_ZERO_DATETIME:
+            return None
         return value
     if isinstance(value, (list, tuple)):
         return filetime_to_datetime(value[0]) if value else None
@@ -142,10 +168,14 @@ def classify_account(user_account_control, last_logon_timestamp,
     now = now or datetime.utcnow()
     last_logon = filetime_to_datetime(last_logon_timestamp)
 
+    elapsed_seconds = None
     days_since_logon = None
     if last_logon is not None:
         elapsed = now - last_logon
-        days_since_logon = int(elapsed.total_seconds() // 86400)
+        # Compara em segundos (sem construir timedelta(days=limite)): um limite
+        # grande nunca estoura e o resultado é o mesmo.
+        elapsed_seconds = elapsed.total_seconds()
+        days_since_logon = int(elapsed_seconds // 86400)
         if days_since_logon < 0:
             days_since_logon = 0  # relógio do DC à frente do backend
 
@@ -157,8 +187,8 @@ def classify_account(user_account_control, last_logon_timestamp,
         }
 
     limit = parse_stale_days(stale_days)
-    if limit > 0 and last_logon is not None:
-        if (now - last_logon) > timedelta(days=limit):
+    if limit > 0 and elapsed_seconds is not None:
+        if elapsed_seconds > limit * 86400:
             return {
                 "ignore": True,
                 "reason": REASON_STALE,
