@@ -220,3 +220,21 @@ $items | Sort-Object DisplayName -Unique | ForEach-Object {
     }
 } | ConvertTo-Json -Compress
 """
+
+
+def ps_identity():
+    """Lê o nome da máquina remota para conferir a identidade antes de coletar (issue #4).
+
+    Mesmo script do backend (backend/app/collector/winrm_collect.py).
+    """
+    return r"""
+$ErrorActionPreference = "Stop"
+$dnsName = $null
+try { $dnsName = (Get-CimInstance Win32_ComputerSystem).DNSHostName } catch {}
+$obj = @{
+    computer_name = $env:COMPUTERNAME
+    dns_hostname  = $dnsName
+    net_name      = [System.Net.Dns]::GetHostName()
+}
+$obj | ConvertTo-Json -Compress
+"""
