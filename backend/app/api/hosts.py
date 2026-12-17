@@ -10,6 +10,10 @@ from app.core.database import (
     HostPatch, HostPendingUpdate, HostPatchStatus,
 )
 from app.core.security import get_current_user, get_read_principal
+from app.core.collect_errors import (
+    classify_connect_error, collect_error_secrets, record_collect_error,
+    record_identity_error, clear_collect_error, scrub_secrets,
+)
 from app.schemas.schemas import CheckinPayload, HostResponse
 from app.api.activity import log_activity
 
@@ -70,6 +74,10 @@ def checkin(body: CheckinPayload, db: Session = Depends(get_db)):
         effective_status = "online"  # está online (SSH respondeu)
     elif body.status == "winrm_unavailable":
         effective_status = "unknown"
+    elif body.status == "error":
+        # Collector falhou na coleta WinRM do host. "error" não é valor válido
+        # do ENUM host_status — gravava lixo (ou falhava em strict mode).
+        effective_status = "unknown"
     elif body.status == "offline":
         effective_status = "offline"
     else:
@@ -99,6 +107,22 @@ def checkin(body: CheckinPayload, db: Session = Depends(get_db)):
         db.flush()
 
     host_id = host.id
+
+    # ---- Erro de coleta por host (issue #7) ----
+    # Checkin com dados coletados (hardware, ou Linux com distro/discos/rede) é
+    # coleta concluída → limpa o erro anterior. "offline" é host sem ping: não
+    # grava erro e não limpa. "winrm_unavailable" (host online sem WinRM/SSH) e
+    # "error" (falha WinRM no collector, com mensagem) gravam o motivo. Payload
+    # do collector continua igual — só campos que ele já envia (status/message).
+    if body.hardware or (body.status == "linux"
+                         and (body.distro or body.disks or body.network)):
+        clear_collect_error(host)
+    elif body.status in ("winrm_unavailable", "error"):
+        category = ("winrm_unavailable" if body.status == "winrm_unavailable"
+                    else classify_connect_error(body.message or body.status))
+        record_collect_error(host, category,
+                             scrub_secrets(body.message, collect_error_secrets(db)) or body.status,
+                             source="collector")
 
     # Hardware
     if body.hardware:
@@ -524,7 +548,20 @@ def _collect_stream_linux(host_id: int, host, db: Session):
                 raise RuntimeError("SSH não respondeu ao teste")
             yield sse({"type": "step_ok", "step": "connect", "message": f"Conectado em {target} ({uname})"})
         except Exception as e:
-            yield sse({"type": "error", "step": "connect", "message": f"Falha na conexão SSH: {str(e)[:200]}"})
+            # Falha de conexão SSH na coleta manual: grava motivo no host (issue #7).
+            category = classify_connect_error(e)
+            scrubbed = scrub_secrets(str(e), collect_error_secrets(db))
+            # Recarrega na sessão — objeto `host` do endpoint está detached no stream
+            host_row = db.query(Host).filter(Host.id == host_id_val).first()
+            if host_row is not None:
+                record_collect_error(host_row, category, scrubbed, source="manual")
+            log_activity(db, activity_type="manual_collect", hostname=host.hostname, host_id=host_id_val,
+                         status="error",
+                         message=f"Coleta manual: falha na conexão SSH ({category}) — {scrubbed[:150]}",
+                         details={"requested": target, "reason": category},
+                         source="manual")
+            db.commit()
+            yield sse({"type": "error", "step": "connect", "message": f"Falha na conexão SSH: {scrubbed[:200]}"})
             yield sse({"type": "done", "success": False, "message": "Falha na conexão SSH"})
             return
 
@@ -565,6 +602,8 @@ def _collect_stream_linux(host_id: int, host, db: Session):
         host_obj.so_type = "linux"
         host_obj.last_seen = datetime.utcnow()
         host_obj.updated_at = datetime.utcnow()
+        # Coleta SSH conectou — limpa erro anterior (issue #7)
+        clear_collect_error(host_obj)
         if host_obj.is_legacy:
             host_obj.is_legacy = False
             host_obj.legacy_since = None
@@ -747,6 +786,11 @@ def _collect_stream_winrm(host_id: int, host, db: Session):
         # Host cadastrado só por IP: identidade não confirmável — nem conecta
         if is_ip_address(host.hostname):
             msg = f"{host.hostname} — host cadastrado só por IP; identidade não confirmável. Coleta bloqueada."
+            # Recarrega na sessão: o generator do SSE roda depois que o request
+            # original fechou a sessão — o objeto `host` está detached.
+            host_row = db.query(Host).filter(Host.id == host_id_val).first()
+            if host_row is not None:
+                record_collect_error(host_row, "identity_ip", msg, source="manual", requested=host.hostname)
             log_activity(db, activity_type="manual_collect", hostname=host.hostname, host_id=host_id_val,
                          status="error", message=f"Coleta manual: {msg}",
                          details={"requested": host.hostname, "reason": "hostname_is_ip"},
@@ -769,6 +813,10 @@ def _collect_stream_winrm(host_id: int, host, db: Session):
             require_host_identity(session, host.hostname, target)
             yield sse({"type": "step_ok", "step": "connect", "message": f"Conectado em {target}"})
         except HostIdentityError as e:
+            # Recarrega na sessão — objeto `host` do endpoint está detached no stream
+            host_row = db.query(Host).filter(Host.id == host_id_val).first()
+            if host_row is not None:
+                record_identity_error(host_row, e, source="manual")
             log_activity(db, activity_type="manual_collect", hostname=host.hostname, host_id=host_id_val,
                          status="error", message=f"Coleta manual: {str(e)}",
                          details={"requested": host.hostname, "reason": "identity_not_confirmed"},
@@ -778,7 +826,20 @@ def _collect_stream_winrm(host_id: int, host, db: Session):
             yield sse({"type": "done", "success": False, "message": "Coleta abortada: identidade não confirmada"})
             return
         except Exception as e:
-            yield sse({"type": "error", "step": "connect", "message": f"Falha na conexão: {str(e)[:200]}"})
+            # Falha de conexão WinRM na coleta manual: grava motivo no host (issue #7).
+            category = classify_connect_error(e)
+            scrubbed = scrub_secrets(str(e), collect_error_secrets(db))
+            # Recarrega na sessão — objeto `host` do endpoint está detached no stream
+            host_row = db.query(Host).filter(Host.id == host_id_val).first()
+            if host_row is not None:
+                record_collect_error(host_row, category, scrubbed, source="manual")
+            log_activity(db, activity_type="manual_collect", hostname=host.hostname, host_id=host_id_val,
+                         status="error",
+                         message=f"Coleta manual: falha na conexão WinRM ({category}) — {scrubbed[:150]}",
+                         details={"requested": target, "reason": category},
+                         source="manual")
+            db.commit()
+            yield sse({"type": "error", "step": "connect", "message": f"Falha na conexão: {scrubbed[:200]}"})
             yield sse({"type": "done", "success": False, "message": "Falha na conexão"})
             return
 
@@ -788,6 +849,8 @@ def _collect_stream_winrm(host_id: int, host, db: Session):
         host_obj.so_type = "windows"
         host_obj.last_seen = datetime.utcnow()
         host_obj.updated_at = datetime.utcnow()
+        # Coleta conectou e validou identidade — limpa erro anterior (issue #7)
+        clear_collect_error(host_obj)
         if host_obj.is_legacy:
             host_obj.is_legacy = False
             host_obj.legacy_since = None

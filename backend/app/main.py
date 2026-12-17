@@ -174,6 +174,10 @@ def _run_auto_collect():
         _ps_anydesk, _ps_ultravnc,
         is_ip_address, resolve_ips, select_confirmed_ip, require_host_identity, HostIdentityError,
     )
+    from app.core.collect_errors import (
+        classify_connect_error, collect_error_secrets, record_collect_error,
+        record_identity_error, clear_collect_error, scrub_secrets,
+    )
     import json as json_mod
 
     cfg = _get_collect_settings()
@@ -189,6 +193,8 @@ def _run_auto_collect():
 
         now = datetime.utcnow()
         stats = {"collected": 0, "offline": 0, "errors": 0}
+        # Issue #7: hosts com falha, para o details do log da rodada (limite 100)
+        failures = []
 
         print(f"[collect-auto] Iniciando coleta de {len(active_hosts)} hosts...")
 
@@ -198,6 +204,10 @@ def _run_auto_collect():
             # Host cadastrado só por IP: identidade não confirmável — não conecta, não coleta
             if is_ip_address(host.hostname):
                 stats["errors"] += 1
+                record_collect_error(host, "identity_ip",
+                                     f"Host cadastrado só por IP ({host.hostname}); identidade não confirmável.",
+                                     source="auto", requested=host.hostname)
+                failures.append({"hostname": host.hostname, "category": "identity_ip"})
                 log_activity(db, activity_type="collector_checkin", hostname=host.hostname, host_id=host.id,
                              status="error",
                              message=f"Coleta auto: {host.hostname} — host cadastrado só por IP; "
@@ -217,6 +227,8 @@ def _run_auto_collect():
                 require_host_identity(session, host.hostname, target)
             except HostIdentityError as e:
                 stats["errors"] += 1
+                record_identity_error(host, e, source="auto")
+                failures.append({"hostname": host.hostname, "category": getattr(e, "category", None) or "identity_mismatch"})
                 log_activity(db, activity_type="collector_checkin", hostname=host.hostname, host_id=host.id,
                              status="error",
                              message=f"Coleta auto: {str(e)}",
@@ -225,9 +237,30 @@ def _run_auto_collect():
                 db.commit()
                 continue
             except Exception as e:
-                stats["offline"] += 1
+                # Issue #7: falha de conexão/autenticação em host que responde vira
+                # erro de coleta com categoria; host sem resposta segue offline.
+                category = classify_connect_error(e)
+                scrubbed = scrub_secrets(str(e), collect_error_secrets(db))
+                # Host que respondeu: ping online (ping sweep) ou a própria falha
+                # prova que ele respondeu (conexão recusada / credencial negada).
+                # Timeout e DNS que não resolve em host sem ping = continua offline
+                # (host sem ping não grava last_collect_error).
+                host_responds = (host.ping_status == "online"
+                                 or category in ("conn_refused", "auth_failed"))
+                if not host_responds:
+                    stats["offline"] += 1
+                    log_activity(db, activity_type="collector_checkin", hostname=host.hostname, host_id=host.id,
+                                 status="offline", message=f"Coleta auto: {host.hostname} offline — {scrubbed[:80]}", source="system")
+                    continue
+                stats["errors"] += 1
+                record_collect_error(host, category, scrubbed, source="auto")
+                failures.append({"hostname": host.hostname, "category": category})
                 log_activity(db, activity_type="collector_checkin", hostname=host.hostname, host_id=host.id,
-                             status="offline", message=f"Coleta auto: {host.hostname} offline — {str(e)[:80]}", source="system")
+                             status="error",
+                             message=f"Coleta auto: {host.hostname} — falha de conexão WinRM ({category}) — {scrubbed[:80]}",
+                             details={"requested": host.hostname, "reason": category},
+                             source="system")
+                db.commit()
                 continue
 
             # Atualiza status do host
@@ -236,6 +269,8 @@ def _run_auto_collect():
             host_obj.so_type = "windows"
             host_obj.last_seen = now
             host_obj.updated_at = now
+            # Coleta conectou e validou identidade — limpa erro anterior (issue #7)
+            clear_collect_error(host_obj)
             if host_obj.is_legacy:
                 host_obj.is_legacy = False
                 host_obj.legacy_since = None
@@ -440,10 +475,15 @@ def _run_auto_collect():
             db.commit()
             stats["collected"] += 1
 
-        # Log geral da rodada
+        # Log geral da rodada — totais + lista dos hosts com falha (issue #7)
         msg = f"Coleta automática concluída: {stats['collected']} coletados, {stats['offline']} offline, {stats['errors']} erros"
+        details = dict(stats)
+        if failures:
+            details["failures"] = failures[:100]
+            if len(failures) > 100:
+                details["failures_omitted"] = len(failures) - 100
         log_activity(db, activity_type="collector_checkin", status="success", message=msg,
-                     details=stats, source="system")
+                     details=details, source="system")
         db.commit()
         print(f"[collect-auto] {msg}")
 
@@ -1017,6 +1057,18 @@ def _migrate_db():
             ("ip_updated_at", "DATETIME DEFAULT NULL"),
             ("dns_ip", "VARCHAR(45) DEFAULT NULL"),
             ("dns_checked_at", "DATETIME DEFAULT NULL"),
+        ]:
+            if col not in columns:
+                conn.execute(sqlalchemy.text(
+                    f"ALTER TABLE hosts ADD COLUMN {col} {ddl}"
+                ))
+                print(f"[migration] Adicionado {col} na tabela hosts")
+
+        # Motivo da última falha de coleta por host (issue #7) — aditivas;
+        # JSON simples com categoria + detalhes (ver app/core/collect_errors.py)
+        for col, ddl in [
+            ("last_collect_error", "TEXT DEFAULT NULL"),
+            ("last_collect_error_at", "DATETIME DEFAULT NULL"),
         ]:
             if col not in columns:
                 conn.execute(sqlalchemy.text(
