@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta
 from fastapi import APIRouter, Depends, HTTPException, Header
 from fastapi.responses import StreamingResponse
+from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -26,12 +27,25 @@ LEGACY_DAYS = 90  # Dias sem contato para considerar legado
 
 
 def _auto_legacy_check(db: Session):
-    """Marca como legado hosts sem contato há 90+ dias."""
+    """Marca como legado hosts sem contato há 90+ dias.
+
+    Referência (issue #9): `last_seen` quando preenchido; se nulo (host nunca
+    coletado, ex.: importado do AD/rede), `created_at`.
+    Host com `last_seen` E `created_at` nulos (linha antiga sem data confiável)
+    fica de fora: sem referência não há como afirmar inatividade, então não
+    vira legado por acidente.
+    """
     threshold = datetime.utcnow() - timedelta(days=LEGACY_DAYS)
     candidates = db.query(Host).filter(
         Host.is_legacy == False,
-        Host.last_seen != None,
-        Host.last_seen < threshold,
+        or_(
+            and_(Host.last_seen != None, Host.last_seen < threshold),
+            and_(
+                Host.last_seen == None,
+                Host.created_at != None,
+                Host.created_at < threshold,
+            ),
+        ),
     ).all()
     now = datetime.utcnow()
     for host in candidates:
