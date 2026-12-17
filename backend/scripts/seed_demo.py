@@ -7,15 +7,30 @@ fictícios para testar o frontend sem precisar do collector real.
 Uso:
     python seed_demo.py
     (ou via API: python seed_demo.py --api http://localhost:8091)
+
+O checkin exige `Authorization: Bearer <COLLECTOR_API_TOKEN>`: o token é lido
+de `--token <valor>` ou da variável de ambiente `COLLECTOR_API_TOKEN`.
 """
 
 import json
+import os
 import random
 import requests
 import sys
 from datetime import datetime, timedelta
 
-API_URL = sys.argv[2] if "--api" in sys.argv and len(sys.argv) > 3 else "http://localhost:8091"
+
+def _arg_value(flag, default=None):
+    """Valor de `--flag valor` na linha de comando (ou default)."""
+    if flag in sys.argv:
+        idx = sys.argv.index(flag) + 1
+        if idx < len(sys.argv):
+            return sys.argv[idx]
+    return default
+
+
+API_URL = _arg_value("--api", "http://localhost:8091")
+COLLECTOR_TOKEN = _arg_value("--token", os.environ.get("COLLECTOR_API_TOKEN", ""))
 
 # ---- Dados fictícios ----
 
@@ -183,7 +198,14 @@ def generate_host(hostname, index, force_days_ago=None):
 def main():
     print(f"Tabularium — Seed de demonstração")
     print(f"API: {API_URL}")
+    if not COLLECTOR_TOKEN:
+        print("AVISO: COLLECTOR_API_TOKEN não definido (use --token ou a variável de ambiente); o checkin responderá 401.")
     print(f"Gerando {len(HOSTNAMES)} hosts...\n")
+
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {COLLECTOR_TOKEN}",
+    }
 
     ok = 0
     fail = 0
@@ -194,7 +216,7 @@ def main():
             resp = requests.post(
                 f"{API_URL}/api/hosts/checkin",
                 json=payload,
-                headers={"Content-Type": "application/json"},
+                headers=headers,
                 timeout=15,
             )
             if resp.status_code in (200, 201):
@@ -225,7 +247,7 @@ def main():
             resp = requests.post(
                 f"{API_URL}/api/hosts/checkin",
                 json=payload,
-                headers={"Content-Type": "application/json"},
+                headers=headers,
                 timeout=15,
             )
             if resp.status_code in (200, 201):

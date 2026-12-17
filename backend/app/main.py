@@ -740,6 +740,8 @@ def _run_auto_ad_discovery():
     import json as json_mod
     from app.core.database import Host, Setting
     from app.api.activity import log_activity
+    from app.core.ad_filter import parse_stale_days, SETTING_KEY_STALE_DAYS
+    from app.core.ad_discovery import AD_DEFAULT_SEARCH_FILTER, search_ad_computers
 
     db = SessionLocal()
     try:
@@ -752,9 +754,11 @@ def _run_auto_ad_discovery():
         bind_dn = settings.get("ad.bind_dn", "")
         password = settings.get("ad.password", "")
         base_dn = settings.get("ad.base_dn", "")
-        search_filter = settings.get("ad.search_filter", "(objectClass=computer)")
+        search_filter = settings.get("ad.search_filter", AD_DEFAULT_SEARCH_FILTER)
         ou_list_raw = settings.get("ad.ou_list", "[]")
         auto_import = settings.get("ad.auto_import", "true").strip().lower() in ("true", "1", "yes")
+        # Mesmo filtro de contas desativadas/obsoletas da descoberta manual (issue #10)
+        stale_days = parse_stale_days(settings.get(f"ad.{SETTING_KEY_STALE_DAYS}"))
 
         try:
             ou_list = json_mod.loads(ou_list_raw) if ou_list_raw else []
@@ -766,7 +770,7 @@ def _run_auto_ad_discovery():
 
         # Importa ldap3
         try:
-            from ldap3 import Server, Connection, ALL, SUBTREE
+            from ldap3 import Server, Connection, ALL
         except ImportError:
             print("[ad-discovery-auto] Biblioteca ldap3 não instalada")
             return
@@ -781,50 +785,27 @@ def _run_auto_ad_discovery():
             print(f"[ad-discovery-auto] Falha ao conectar ao AD: {e}")
             return
 
-        # Busca computadores
+        # Busca computadores (já filtrados: contas desativadas/obsoletas ignoradas)
         search_bases = ou_list if ou_list else [base_dn]
-        ad_hosts = []
-
-        for base in search_bases:
-            try:
-                conn.search(
-                    search_base=base,
-                    search_filter=search_filter,
-                    search_scope=SUBTREE,
-                    attributes=["cn", "dNSHostName", "name", "operatingSystem"],
-                )
-                for entry in conn.entries:
-                    hostname = ""
-                    if hasattr(entry, "dNSHostName") and entry.dNSHostName.value:
-                        hostname = entry.dNSHostName.value.split(".")[0]
-                    elif hasattr(entry, "cn") and entry.cn.value:
-                        hostname = entry.cn.value
-                    elif hasattr(entry, "name") and entry.name.value:
-                        hostname = entry.name.value
-                    if hostname:
-                        ad_hosts.append({
-                            "hostname": hostname.upper(),
-                            "os": getattr(entry, "operatingSystem", None) and entry.operatingSystem.value or "",
-                            "dn": entry.entry_dn,
-                        })
-            except Exception:
-                pass
+        unique, skipped = search_ad_computers(
+            conn, search_bases, search_filter, stale_days
+        )
 
         conn.unbind()
-
-        # Deduplica
-        seen = set()
-        unique = []
-        for h in ad_hosts:
-            if h["hostname"] not in seen:
-                seen.add(h["hostname"])
-                unique.append(h)
 
         # Verifica quais já existem
         existing = {h.hostname.upper() for h in db.query(Host).all()}
         new_hosts = [h for h in unique if h["hostname"] not in existing]
 
-        print(f"[ad-discovery-auto] {len(unique)} computadores no AD, {len(new_hosts)} novos")
+        skipped_count = len(skipped["items"])
+        skipped_msg = ""
+        if skipped_count:
+            skipped_msg = (
+                f", {skipped_count} ignorada(s)"
+                f" ({skipped['disabled']} desativada(s), {skipped['stale']} sem logon há mais de {stale_days} dias)"
+            )
+
+        print(f"[ad-discovery-auto] {len(unique)} computadores no AD, {len(new_hosts)} novos{skipped_msg}")
 
         # Auto-importa se habilitado
         if auto_import and new_hosts:
@@ -843,8 +824,10 @@ def _run_auto_ad_discovery():
             log_activity(db,
                 activity_type="discovery_run",
                 status="success",
-                message=f"AD Discovery auto: {len(unique)} no AD, {imported} novos importados",
-                details={"total": len(unique), "imported": imported, "new": len(new_hosts), "auto": True, "source": "ad"},
+                message=f"AD Discovery auto: {len(unique)} no AD, {imported} novos importados{skipped_msg}",
+                details={"total": len(unique), "imported": imported, "new": len(new_hosts), "auto": True, "source": "ad",
+                         "skipped": skipped_count, "skipped_disabled": skipped["disabled"],
+                         "skipped_stale": skipped["stale"], "stale_days": stale_days},
                 source="system",
             )
             db.commit()
@@ -853,8 +836,10 @@ def _run_auto_ad_discovery():
             log_activity(db,
                 activity_type="discovery_run",
                 status="success",
-                message=f"AD Discovery auto: {len(unique)} no AD, {len(new_hosts)} novos (auto-import desabilitado)",
-                details={"total": len(unique), "new": len(new_hosts), "auto": True, "source": "ad"},
+                message=f"AD Discovery auto: {len(unique)} no AD, {len(new_hosts)} novos (auto-import desabilitado){skipped_msg}",
+                details={"total": len(unique), "new": len(new_hosts), "auto": True, "source": "ad",
+                         "skipped": skipped_count, "skipped_disabled": skipped["disabled"],
+                         "skipped_stale": skipped["stale"], "stale_days": stale_days},
                 source="system",
             )
             db.commit()
@@ -862,8 +847,10 @@ def _run_auto_ad_discovery():
             log_activity(db,
                 activity_type="discovery_run",
                 status="success",
-                message=f"AD Discovery auto: {len(unique)} no AD, nenhum novo",
-                details={"total": len(unique), "new": 0, "auto": True, "source": "ad"},
+                message=f"AD Discovery auto: {len(unique)} no AD, nenhum novo{skipped_msg}",
+                details={"total": len(unique), "new": 0, "auto": True, "source": "ad",
+                         "skipped": skipped_count, "skipped_disabled": skipped["disabled"],
+                         "skipped_stale": skipped["stale"], "stale_days": stale_days},
                 source="system",
             )
             db.commit()
@@ -1231,6 +1218,29 @@ def _migrate_db():
                           "novo tipo não adicionado; a atividade degrada para o tipo da ação")
     except Exception as e:
         print(f"[migration] Erro ao migrar activity_log (issue #8): {e}")
+
+    # Issue #11 — limpeza de órfãos deixados por exclusões antigas de host nas
+    # tabelas de patches/updates/status/distro (não têm FK). Só essas 4 tabelas;
+    # activity_log é auditoria e nunca é tocado. Idempotente e tolera tabela
+    # ausente (banco novo).
+    try:
+        tables = set(sqlalchemy.inspect(engine).get_table_names())
+        if 'hosts' in tables:
+            for table in ('host_patches', 'host_pending_updates', 'host_patch_status', 'host_distro'):
+                if table not in tables:
+                    continue
+                conn = engine.connect()
+                try:
+                    result = conn.execute(sqlalchemy.text(
+                        f"DELETE FROM {table} WHERE host_id NOT IN (SELECT id FROM hosts)"
+                    ))
+                    conn.commit()
+                    if result.rowcount:
+                        print(f"[migration] Removidos {result.rowcount} órfão(s) de {table}")
+                finally:
+                    conn.close()
+    except Exception as e:
+        print(f"[migration] Erro ao limpar órfãos de patches (issue #11): {e}")
 
 
 def _seed_admin():

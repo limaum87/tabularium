@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta
 from fastapi import APIRouter, Depends, HTTPException, Header
 from fastapi.responses import StreamingResponse
+from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -9,7 +10,7 @@ from app.core.database import (
     HostLicense, HostSoftware, HostRemoteAccess, ScanHistory, HostDistro,
     HostPatch, HostPendingUpdate, HostPatchStatus,
 )
-from app.core.security import get_current_user, get_read_principal
+from app.core.security import get_current_user, get_read_principal, require_collector_token
 from app.core.collect_errors import (
     classify_connect_error, collect_error_secrets, record_collect_error,
     record_identity_error, clear_collect_error, scrub_secrets,
@@ -26,12 +27,25 @@ LEGACY_DAYS = 90  # Dias sem contato para considerar legado
 
 
 def _auto_legacy_check(db: Session):
-    """Marca como legado hosts sem contato há 90+ dias."""
+    """Marca como legado hosts sem contato há 90+ dias.
+
+    Referência (issue #9): `last_seen` quando preenchido; se nulo (host nunca
+    coletado, ex.: importado do AD/rede), `created_at`.
+    Host com `last_seen` E `created_at` nulos (linha antiga sem data confiável)
+    fica de fora: sem referência não há como afirmar inatividade, então não
+    vira legado por acidente.
+    """
     threshold = datetime.utcnow() - timedelta(days=LEGACY_DAYS)
     candidates = db.query(Host).filter(
         Host.is_legacy == False,
-        Host.last_seen != None,
-        Host.last_seen < threshold,
+        or_(
+            and_(Host.last_seen != None, Host.last_seen < threshold),
+            and_(
+                Host.last_seen == None,
+                Host.created_at != None,
+                Host.created_at < threshold,
+            ),
+        ),
     ).all()
     now = datetime.utcnow()
     for host in candidates:
@@ -45,8 +59,11 @@ def _auto_legacy_check(db: Session):
 # ---- Checkin (collector) ----
 
 @router.post("/checkin")
-def checkin(body: CheckinPayload, db: Session = Depends(get_db)):
-    """Recebe dados do collector e atualiza o banco."""
+def checkin(body: CheckinPayload, db: Session = Depends(get_db), _=Depends(require_collector_token)):
+    """Recebe dados do collector e atualiza o banco.
+
+    Exige `Authorization: Bearer <COLLECTOR_API_TOKEN>` (issue #13).
+    """
     # Busca ou cria host
     host = db.query(Host).filter(Host.hostname == body.hostname).first()
     now = datetime.utcnow()
@@ -1399,6 +1416,11 @@ def delete_host(host_id: int, db: Session = Depends(get_db), _=Depends(get_curre
     db.query(HostSoftware).filter(HostSoftware.host_id == host_id).delete()
     db.query(HostRemoteAccess).filter(HostRemoteAccess.host_id == host_id).delete()
     db.query(ScanHistory).filter(ScanHistory.host_id == host_id).delete()
+    db.query(HostPatch).filter(HostPatch.host_id == host_id).delete()
+    db.query(HostPendingUpdate).filter(HostPendingUpdate.host_id == host_id).delete()
+    db.query(HostPatchStatus).filter(HostPatchStatus.host_id == host_id).delete()
+    db.query(HostDistro).filter(HostDistro.host_id == host_id).delete()
+    # activity_log é auditoria e é preservado (hostname fica gravado na própria linha)
     db.delete(host)
     db.commit()
     return {"detail": f"Host {hostname} excluído permanentemente"}
