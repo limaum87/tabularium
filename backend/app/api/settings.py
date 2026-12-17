@@ -10,6 +10,10 @@ from app.core.security import require_role, generate_api_key
 from app.core.patch_updates import (
     SETTING_KEY_IGNORE_DRIVERS, SETTING_CATEGORY_PATCHES, parse_bool_setting,
 )
+from app.core.ad_filter import (
+    SETTING_KEY_STALE_DAYS, DEFAULT_STALE_DAYS, MAX_STALE_DAYS,
+    parse_stale_days_strict,
+)
 
 router = APIRouter(prefix="/api/settings", tags=["settings"])
 
@@ -162,6 +166,20 @@ def save_settings(body: SettingsBatch, db: Session = Depends(get_db), _=Depends(
                 )
             value = "true" if parsed else "false"
             category = SETTING_CATEGORY_PATCHES
+        elif item.key == SETTING_KEY_STALE_DAYS:
+            # ad.stale_days (issue #10): inteiro de 0 a MAX_STALE_DAYS;
+            # 0 desliga o filtro por data
+            parsed = parse_stale_days_strict(value)
+            if parsed is None:
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        "Ignorar contas sem logon (ad.stale_days) deve ser um "
+                        f"número inteiro entre 0 e {MAX_STALE_DAYS} "
+                        f"(default {DEFAULT_STALE_DAYS})"
+                    ),
+                )
+            value = str(parsed)
         prepared.append((item.key, value, category))
 
     for key, value, category in prepared:

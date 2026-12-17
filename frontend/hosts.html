@@ -275,6 +275,7 @@
                         </div>
                     </div>
                     <div id="discovery-list"></div>
+                    <div id="discovery-skipped" style="display:none;margin-top:16px;"></div>
                 </div>
                 <div id="discovery-error" style="display:none;"></div>
             </div>
@@ -485,7 +486,31 @@
                     <div>Total: <span class="val">${data.total}</span></div>
                     <div>Novos: <span class="val" style="color:var(--accent)">${data.new_count}</span></div>
                     <div>Já no banco: <span class="val">${data.existing_count}</span></div>
+                    <div>Ignoradas: <span class="val" style="color:var(--warning)">${data.skipped_count || 0}</span></div>
                 `;
+
+                // Ignoradas (issue #10): contas desativadas ou sem logon além do limite
+                const skipped = data.skipped || [];
+                const skippedBox = document.getElementById('discovery-skipped');
+                if (skipped.length > 0) {
+                    const parts = [];
+                    if (data.skipped_disabled) parts.push(`${data.skipped_disabled} desativada(s)`);
+                    if (data.skipped_stale) parts.push(`${data.skipped_stale} sem logon há mais de ${data.stale_days} dias`);
+                    skippedBox.style.display = 'block';
+                    skippedBox.innerHTML = `
+                        <div style="font-size:11px;color:var(--text-muted);text-transform:uppercase;letter-spacing:0.08em;margin-bottom:8px;">
+                            Ignoradas: ${esc(data.skipped_count)} — ${esc(parts.join(', '))}
+                        </div>
+                        ${skipped.map(s => `<div class="checkbox-row" style="opacity:0.7;">
+                            <span class="host-name">${esc(s.hostname)}</span>
+                            <span class="host-os">${s.reason === 'disabled' ? 'conta desativada' : esc(`sem logon há ${s.days_since_logon} dias`)}</span>
+                            <span class="badge-existing">IGNORADA</span>
+                        </div>`).join('')}
+                    `;
+                } else {
+                    skippedBox.style.display = 'none';
+                    skippedBox.innerHTML = '';
+                }
 
                 // List
                 const list = document.getElementById('discovery-list');
