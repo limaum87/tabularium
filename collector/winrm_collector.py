@@ -4,11 +4,14 @@ import json
 
 import winrm
 
+from collector.host_identity import (
+    HostIdentityError, abort_if_ip, confirm_host_identity, pick_remote_name, resolve_ip,
+)
 from collector.logger import get_logger
 from collector.scripts.powershell_scripts import (
     ps_hardware, ps_disks, ps_network,
     ps_windows_license, ps_office_license, ps_software,
-    ps_hotfixes, ps_pending_updates,
+    ps_hotfixes, ps_pending_updates, ps_identity,
 )
 
 log = get_logger()
@@ -39,6 +42,37 @@ class WinRMCollector:
         )
         return session
 
+    def _read_remote_name(self, session):
+        """Lê o nome da máquina remota (DNSHostName/COMPUTERNAME) na sessão.
+
+        None se o comando falhar ou vier vazio.
+        """
+        try:
+            raw = self._run_script(session, ps_identity())
+        except Exception:
+            return None
+        return pick_remote_name(self._safe_json(raw, "identity"))
+
+    def _require_host_identity(self, session, hostname):
+        """Confere a identidade da máquina remota na sessão já conectada.
+
+        Levanta HostIdentityError (operação abortada) quando o nome remoto não
+        bate com o hostname pedido — registro DNS desatualizado (issue #4).
+        """
+        remote_name = self._read_remote_name(session)
+        return confirm_host_identity(hostname, remote_name, resolve_ip_fn=resolve_ip)
+
+    def _connect_verified(self, hostname, operation_timeout_sec=60, read_timeout_sec=90):
+        """Conecta e confere a identidade da máquina remota antes de coletar."""
+        abort_if_ip(hostname)
+        session = self._connect(
+            hostname,
+            operation_timeout_sec=operation_timeout_sec,
+            read_timeout_sec=read_timeout_sec,
+        )
+        self._require_host_identity(session, hostname)
+        return session
+
     def _run_script(self, session, script):
         """Executa um script PowerShell e retorna o stdout como string."""
         result = session.run_ps(script)
@@ -60,7 +94,8 @@ class WinRMCollector:
     def collect(self, hostname):
         """Coleta todos os dados de um host. Retorna dict pronto para o checkin."""
         log.info(f"  Coletando dados de {hostname}...")
-        session = self._connect(hostname)
+        # Identidade conferida em cada sessão WinRM antes de rodar qualquer script
+        session = self._connect_verified(hostname)
 
         data = {"hostname": hostname}
 
@@ -91,7 +126,7 @@ class WinRMCollector:
             data["network"] = []
 
         # Licenças — sessão com timeout maior
-        lic_session = self._connect(hostname, operation_timeout_sec=120, read_timeout_sec=180)
+        lic_session = self._connect_verified(hostname, operation_timeout_sec=120, read_timeout_sec=180)
         licenses = []
         for ps_func, label in [(ps_windows_license, "windows"), (ps_office_license, "office")]:
             try:
@@ -117,16 +152,18 @@ class WinRMCollector:
 
         # Patches (KBs + updates pendentes)
         try:
-            hf_session = self._connect(hostname, operation_timeout_sec=30, read_timeout_sec=40)
+            hf_session = self._connect_verified(hostname, operation_timeout_sec=30, read_timeout_sec=40)
             raw = self._run_script(hf_session, ps_hotfixes())
             parsed = self._safe_json(raw, "hotfixes")
             data["patches"] = parsed if isinstance(parsed, list) else [parsed] if parsed else []
+        except HostIdentityError:
+            raise
         except Exception as e:
             log.warning(f"  ⚠ hotfixes: {e}")
             data["patches"] = None
 
         try:
-            wu_session = self._connect(hostname, operation_timeout_sec=60, read_timeout_sec=360)
+            wu_session = self._connect_verified(hostname, operation_timeout_sec=60, read_timeout_sec=360)
             raw = self._run_script(wu_session, ps_pending_updates())
             parsed = self._safe_json(raw, "pending-updates") or {}
             if parsed.get("ok"):
@@ -135,6 +172,8 @@ class WinRMCollector:
             else:
                 data["pending_updates"] = []
                 data["patch_status"] = {"last_error": (parsed.get("error") or "")[:500]}
+        except HostIdentityError:
+            raise
         except Exception as e:
             log.warning(f"  ⚠ pending updates: {e}")
             data["pending_updates"] = []

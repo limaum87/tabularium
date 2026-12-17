@@ -20,6 +20,7 @@ from datetime import datetime
 import schedule as schedule_lib
 
 from collector.config_reader import load_config, get_config
+from collector.host_identity import HostIdentityError
 from collector.logger import setup_logging, get_logger
 from collector.ldap_discovery import discover_hosts
 from collector.ping_check import check_hosts
@@ -140,7 +141,7 @@ def run_collection():
         log.info("Nenhum host com WinRM acessível. Pulando coleta.")
     else:
         collector = WinRMCollector(cfg)
-        stats = {"collected": 0, "api_ok": 0, "api_fail": 0, "errors": 0}
+        stats = {"collected": 0, "api_ok": 0, "api_fail": 0, "errors": 0, "identity_blocked": 0}
 
         log.info(f"WinRM: coletando {len(winrm_hosts)} hosts...")
         for i, host in enumerate(winrm_hosts, 1):
@@ -158,12 +159,18 @@ def run_collection():
 
                 stats["collected"] += 1
 
+            except HostIdentityError as e:
+                # Identidade não confirmada: não coleta e não envia checkin —
+                # os dados seriam de outra máquina (registro DNS desatualizado).
+                log.error(f"    ✗ {hostname}: identidade não confirmada — {e}")
+                stats["identity_blocked"] += 1
+
             except Exception as e:
                 log.error(f"    ✗ Erro ao coletar {hostname}: {e}")
                 stats["errors"] += 1
                 api.send_scan_result(hostname, "error", str(e)[:200])
 
-        log.info(f"WinRM: coletados={stats['collected']} | API OK={stats['api_ok']} | API fail={stats['api_fail']} | erros={stats['errors']}")
+        log.info(f"WinRM: coletados={stats['collected']} | API OK={stats['api_ok']} | API fail={stats['api_fail']} | erros={stats['errors']} | identidade bloqueada={stats['identity_blocked']}")
 
     # -------------------------------------------------------
     # 7. Resumo final
