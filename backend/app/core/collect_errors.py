@@ -27,15 +27,41 @@ MAX_FIELD_LEN = 150    # truncamento dos campos estruturados (nomes/IPs)
 def scrub_secrets(text, secrets):
     """Remove credenciais configuradas do texto de um erro (best effort).
 
-    Segredos curtos (<4 chars) são ignorados para não destruir a mensagem.
+    Não há tamanho mínimo: uma senha curta configurada também é segredo e não
+    pode aparecer no texto gravado/exibido (o campo vai para o HostResponse).
+    Segredos são aplicados do mais longo para o mais curto para evitar que um
+    prefixo curto impeça a remoção do segredo completo.
     """
     if not text:
         return text
     cleaned = str(text)
-    for secret in secrets or []:
-        if secret and len(secret) >= 4:
-            cleaned = cleaned.replace(secret, "***")
+    ordered = sorted((str(s) for s in (secrets or []) if s), key=len, reverse=True)
+    for secret in ordered:
+        cleaned = cleaned.replace(secret, "***")
     return cleaned
+
+
+def _inner_exceptions(exc):
+    """Exceções agregadas: paramiko NoValidConnectionsError.errors (dict) e
+    ExceptionGroup.exceptions (list)."""
+    inner = getattr(exc, "errors", None)
+    if inner is None:
+        inner = getattr(exc, "exceptions", None)
+    if isinstance(inner, dict):
+        return list(inner.values())
+    if isinstance(inner, (list, tuple)):
+        return list(inner)
+    return []
+
+
+def _exception_parts(exc, depth=0):
+    """Lista (nome_da_classe, mensagem) da exceção e das que ela agrega."""
+    parts = [(type(exc).__name__, str(exc))]
+    if depth < 3:
+        for sub in _inner_exceptions(exc):
+            if isinstance(sub, BaseException):
+                parts.extend(_exception_parts(sub, depth + 1))
+    return parts
 
 
 def classify_connect_error(exc):
@@ -43,10 +69,14 @@ def classify_connect_error(exc):
 
     Reconhece por nome de classe + trechos de mensagem, cobrindo pywinrm 0.5
     (InvalidCredentialsError / WinRMTransportError), requests e paramiko.
+    Exceções agregadas (NoValidConnectionsError, ExceptionGroup) são abertas:
+    a mensagem externa perde o motivo real (ex.: "Unable to connect to port
+    22" sem "refused"), que está nas exceções internas.
     """
     if isinstance(exc, BaseException):
-        cls = type(exc).__name__.lower()
-        text = f"{type(exc).__name__}: {exc}"
+        parts = _exception_parts(exc)
+        cls = " ".join(name.lower() for name, _ in parts)
+        text = " | ".join(f"{name}: {msg}" for name, msg in parts)
     else:
         cls = ""
         text = str(exc or "")
@@ -75,6 +105,7 @@ def classify_connect_error(exc):
         return "conn_refused"
     # 4) DNS não resolve o nome (socket.gaierror)
     if ("getaddrinfo" in low
+            or "gaierror" in cls
             or "failed to resolve" in low
             or "name or service not known" in low
             or "temporary failure in name resolution" in low
@@ -85,14 +116,61 @@ def classify_connect_error(exc):
 
 
 def collect_error_secrets(db):
-    """Credenciais configuradas no banco, para scrub das mensagens de erro."""
+    """Credenciais configuradas no banco, para scrub das mensagens de erro.
+
+    Devolve o valor como está e a versão sem espaços nas pontas: se a senha
+    configurada tiver espaços, nenhuma das duas formas pode vazar.
+    """
     from app.core.database import Setting
 
     rows = db.query(Setting).filter(
         Setting.category.in_(("winrm", "ssh", "ad")),
         Setting.key.in_(("password", "key_passphrase", "private_key")),
     ).all()
-    return [r.value.strip() for r in rows if r.value and r.value.strip()]
+    values = []
+    for r in rows:
+        if not r.value:
+            continue
+        values.append(r.value)
+        stripped = r.value.strip()
+        if stripped and stripped != r.value:
+            values.append(stripped)
+    return values
+
+
+def host_responds_ping(hostname):
+    """Ping ao vivo (ICMP) para decidir se um host sem resposta está offline.
+
+    Regra da issue #7: host sem ping continua offline e não vira erro de
+    coleta. O ping_status gravado pelo sweep pode estar velho (a máquina pode
+    ter desligado depois do último sweep online), então a decisão usa um ping
+    novo no momento da falha. Mesmo comando do ping sweep do backend.
+    """
+    if not hostname:
+        return False
+    import subprocess
+
+    try:
+        result = subprocess.run(
+            ["ping", "-c", "1", "-W", "2", str(hostname)],
+            capture_output=True, text=True, timeout=5,
+        )
+        return result.returncode == 0
+    except Exception:
+        return False
+
+
+def should_record_connect_error(category, hostname):
+    """Distingue ausência de resposta de falha em host acessível.
+
+    - Conexão recusada ou credencial negada provam que a máquina respondeu
+      (o host fechou/negou a conexão): grava sempre.
+    - Timeout, DNS que não resolve e erro inesperado podem ser só a máquina
+      desligada: grava apenas se um ping ao vivo confirmar que responde agora.
+    """
+    if category in ("conn_refused", "auth_failed"):
+        return True
+    return host_responds_ping(hostname)
 
 
 def record_collect_error(host, category, message, source, **extra):

@@ -274,9 +274,12 @@ def require_host_identity(session, expected_hostname, target=None):
 
     remote_name = _read_remote_name(session)
     if not remote_name:
+        # IP resolvido ainda ajuda o diagnóstico (DNS desatualizado/apontando
+        # para outra máquina sem nome legível) — issue #7.
+        resolved = resolve_ip(target) if target else None
         raise HostIdentityError(
             f"Não foi possível ler o nome da máquina remota ({expected_hostname}); operação abortada.",
-            category="identity_unreadable", requested=expected_hostname,
+            category="identity_unreadable", requested=expected_hostname, resolved_ip=resolved,
         )
 
     if not names_match(expected_hostname, remote_name):

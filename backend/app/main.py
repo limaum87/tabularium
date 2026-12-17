@@ -177,6 +177,7 @@ def _run_auto_collect():
     from app.core.collect_errors import (
         classify_connect_error, collect_error_secrets, record_collect_error,
         record_identity_error, clear_collect_error, scrub_secrets,
+        should_record_connect_error,
     )
     import json as json_mod
 
@@ -241,13 +242,11 @@ def _run_auto_collect():
                 # erro de coleta com categoria; host sem resposta segue offline.
                 category = classify_connect_error(e)
                 scrubbed = scrub_secrets(str(e), collect_error_secrets(db))
-                # Host que respondeu: ping online (ping sweep) ou a própria falha
-                # prova que ele respondeu (conexão recusada / credencial negada).
-                # Timeout e DNS que não resolve em host sem ping = continua offline
-                # (host sem ping não grava last_collect_error).
-                host_responds = (host.ping_status == "online"
-                                 or category in ("conn_refused", "auth_failed"))
-                if not host_responds:
+                # Host que respondeu: conexão recusada / credencial negada, ou ping
+                # ao vivo agora (o ping_status do sweep pode estar velho). Timeout,
+                # DNS e erro inesperado em host sem ping = continua offline (host sem
+                # ping não grava last_collect_error).
+                if not should_record_connect_error(category, target):
                     stats["offline"] += 1
                     log_activity(db, activity_type="collector_checkin", hostname=host.hostname, host_id=host.id,
                                  status="offline", message=f"Coleta auto: {host.hostname} offline — {scrubbed[:80]}", source="system")
@@ -269,8 +268,6 @@ def _run_auto_collect():
             host_obj.so_type = "windows"
             host_obj.last_seen = now
             host_obj.updated_at = now
-            # Coleta conectou e validou identidade — limpa erro anterior (issue #7)
-            clear_collect_error(host_obj)
             if host_obj.is_legacy:
                 host_obj.is_legacy = False
                 host_obj.legacy_since = None
@@ -279,6 +276,11 @@ def _run_auto_collect():
             host_id_val = host.id
             total_success = 0
             total_fail = 0
+            # Issue #7: falhas depois da conexão (comandos de inventário) são
+            # registradas no fim do host — o erro só é limpo se a coleta inteira
+            # terminar bem.
+            failed_steps = []
+            first_error = None
 
             # HARDWARE
             try:
@@ -300,7 +302,9 @@ def _run_auto_collect():
                         db.add(HostHardware(host_id=host_id_val, **hw_data))
                     db.commit()
                     total_success += 1
-            except Exception:
+            except Exception as e:
+                failed_steps.append("hardware")
+                first_error = first_error or str(e)
                 total_fail += 1
 
             # DISCOS
@@ -314,7 +318,9 @@ def _run_auto_collect():
                                     free_gb=d.get("free_gb"), filesystem=d.get("filesystem"), updated_at=now))
                 db.commit()
                 total_success += 1
-            except Exception:
+            except Exception as e:
+                failed_steps.append("disks")
+                first_error = first_error or str(e)
                 total_fail += 1
 
             # REDE
@@ -330,8 +336,10 @@ def _run_auto_collect():
                                        adapter_name=n.get("adapter_name"), updated_at=now))
                 db.commit()
                 total_success += 1
-            except Exception:
+            except Exception as e:
                 db.rollback()
+                failed_steps.append("network")
+                first_error = first_error or str(e)
                 total_fail += 1
 
             # IP CONFIRMADO — a resolução DNS sozinha não confirma o destino da
@@ -371,7 +379,9 @@ def _run_auto_collect():
                                        detection_method=lic.get("detection_method"), updated_at=now))
                 db.commit()
                 total_success += 1
-            except Exception:
+            except Exception as e:
+                failed_steps.append("licenses")
+                first_error = first_error or str(e)
                 total_fail += 1
 
             # SOFTWARE
@@ -386,7 +396,9 @@ def _run_auto_collect():
                                         install_location=sw.get("install_location"), updated_at=now))
                 db.commit()
                 total_success += 1
-            except Exception:
+            except Exception as e:
+                failed_steps.append("software")
+                first_error = first_error or str(e)
                 total_fail += 1
 
             # PATCHES (KBs + updates pendentes)
@@ -427,7 +439,9 @@ def _run_auto_collect():
                     db.add(HostPatchStatus(host_id=host_id_val, **ps_values))
                 db.commit()
                 total_success += 1
-            except Exception:
+            except Exception as e:
+                failed_steps.append("patches")
+                first_error = first_error or str(e)
                 total_fail += 1
 
             # ACESSO REMOTO
@@ -460,7 +474,9 @@ def _run_auto_collect():
                     db.add(HostRemoteAccess(host_id=host_id_val, **ra_data))
                 db.commit()
                 total_success += 1
-            except Exception:
+            except Exception as e:
+                failed_steps.append("remote_access")
+                first_error = first_error or str(e)
                 total_fail += 1
 
             # Scan history
@@ -472,8 +488,20 @@ def _run_auto_collect():
                          message=f"Coleta auto: {host.hostname} — {total_success} OK, {total_fail} falha(s)",
                          details={"success": total_success, "fail": total_fail},
                          source="system")
+            if total_fail == 0:
+                # Coleta inteira concluída — limpa erro anterior (issue #7)
+                clear_collect_error(host_obj)
+                stats["collected"] += 1
+            else:
+                # Conectou mas a coleta falhou no meio: grava o motivo e conta
+                # como erro do host, sem entrar em "coletados" (issue #7)
+                msg = (f"Falha na coleta após conectar: {total_fail} bloco(s) falharam "
+                       f"({', '.join(failed_steps)}): {first_error or ''}")
+                record_collect_error(host_obj, "unexpected",
+                                     scrub_secrets(msg, collect_error_secrets(db)), source="auto")
+                failures.append({"hostname": host.hostname, "category": "unexpected"})
+                stats["errors"] += 1
             db.commit()
-            stats["collected"] += 1
 
         # Log geral da rodada — totais + lista dos hosts com falha (issue #7)
         msg = f"Coleta automática concluída: {stats['collected']} coletados, {stats['offline']} offline, {stats['errors']} erros"
