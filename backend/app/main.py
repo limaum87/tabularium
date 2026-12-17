@@ -304,7 +304,7 @@ def _run_auto_collect():
                     total_success += 1
             except Exception as e:
                 failed_steps.append("hardware")
-                first_error = first_error or str(e)
+                first_error = first_error or e
                 total_fail += 1
 
             # DISCOS
@@ -320,7 +320,7 @@ def _run_auto_collect():
                 total_success += 1
             except Exception as e:
                 failed_steps.append("disks")
-                first_error = first_error or str(e)
+                first_error = first_error or e
                 total_fail += 1
 
             # REDE
@@ -339,7 +339,7 @@ def _run_auto_collect():
             except Exception as e:
                 db.rollback()
                 failed_steps.append("network")
-                first_error = first_error or str(e)
+                first_error = first_error or e
                 total_fail += 1
 
             # IP CONFIRMADO — a resolução DNS sozinha não confirma o destino da
@@ -357,6 +357,7 @@ def _run_auto_collect():
             # LICENÇAS
             try:
                 licenses = []
+                license_failures = []
                 for ps_func, label in [(_ps_windows_license, "windows"), (_ps_office_license, "office")]:
                     try:
                         raw = _run_ps(session, ps_func())
@@ -366,8 +367,9 @@ def _run_auto_collect():
                                 licenses.extend(parsed)
                             else:
                                 licenses.append(parsed)
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        license_failures.append(label)
+                        first_error = first_error or e
                 db.query(HostLicense).filter(HostLicense.host_id == host_id_val).delete()
                 for lic in licenses:
                     db.add(HostLicense(host_id=host_id_val, product=lic.get("product", "windows"),
@@ -378,10 +380,14 @@ def _run_auto_collect():
                                        click_to_run=lic.get("click_to_run"),
                                        detection_method=lic.get("detection_method"), updated_at=now))
                 db.commit()
-                total_success += 1
+                if license_failures:
+                    failed_steps.append("licenses")
+                    total_fail += 1
+                else:
+                    total_success += 1
             except Exception as e:
                 failed_steps.append("licenses")
-                first_error = first_error or str(e)
+                first_error = first_error or e
                 total_fail += 1
 
             # SOFTWARE
@@ -398,7 +404,7 @@ def _run_auto_collect():
                 total_success += 1
             except Exception as e:
                 failed_steps.append("software")
-                first_error = first_error or str(e)
+                first_error = first_error or e
                 total_fail += 1
 
             # PATCHES (KBs + updates pendentes)
@@ -441,7 +447,7 @@ def _run_auto_collect():
                 total_success += 1
             except Exception as e:
                 failed_steps.append("patches")
-                first_error = first_error or str(e)
+                first_error = first_error or e
                 total_fail += 1
 
             # ACESSO REMOTO
@@ -476,7 +482,7 @@ def _run_auto_collect():
                 total_success += 1
             except Exception as e:
                 failed_steps.append("remote_access")
-                first_error = first_error or str(e)
+                first_error = first_error or e
                 total_fail += 1
 
             # Scan history
@@ -497,9 +503,10 @@ def _run_auto_collect():
                 # como erro do host, sem entrar em "coletados" (issue #7)
                 msg = (f"Falha na coleta após conectar: {total_fail} bloco(s) falharam "
                        f"({', '.join(failed_steps)}): {first_error or ''}")
-                record_collect_error(host_obj, "unexpected",
+                category = classify_connect_error(first_error)
+                record_collect_error(host_obj, category,
                                      scrub_secrets(msg, collect_error_secrets(db)), source="auto")
-                failures.append({"hostname": host.hostname, "category": "unexpected"})
+                failures.append({"hostname": host.hostname, "category": category})
                 stats["errors"] += 1
             db.commit()
 

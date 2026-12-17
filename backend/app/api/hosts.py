@@ -651,7 +651,7 @@ def _collect_stream_linux(host_id: int, host, db: Session):
             db.rollback()
             yield sse({"type": "step_fail", "step": "distro", "message": f"✗ Falha: {str(e)[:100]}"})
             failed_steps.append("distro")
-            first_error = first_error or str(e)
+            first_error = first_error or e
             total_fail += 1
 
         # ---- HARDWARE ----
@@ -688,7 +688,7 @@ def _collect_stream_linux(host_id: int, host, db: Session):
             db.rollback()
             yield sse({"type": "step_fail", "step": "hardware", "message": f"✗ Falha: {str(e)[:100]}"})
             failed_steps.append("hardware")
-            first_error = first_error or str(e)
+            first_error = first_error or e
             total_fail += 1
 
         # ---- DISCOS ----
@@ -708,7 +708,7 @@ def _collect_stream_linux(host_id: int, host, db: Session):
             db.rollback()
             yield sse({"type": "step_fail", "step": "disks", "message": f"✗ Falha: {str(e)[:100]}"})
             failed_steps.append("disks")
-            first_error = first_error or str(e)
+            first_error = first_error or e
             total_fail += 1
 
         # ---- REDE ----
@@ -728,7 +728,7 @@ def _collect_stream_linux(host_id: int, host, db: Session):
             db.rollback()
             yield sse({"type": "step_fail", "step": "network", "message": f"✗ Falha: {str(e)[:100]}"})
             failed_steps.append("network")
-            first_error = first_error or str(e)
+            first_error = first_error or e
             total_fail += 1
 
         # ---- SOFTWARE ----
@@ -747,7 +747,7 @@ def _collect_stream_linux(host_id: int, host, db: Session):
             db.rollback()
             yield sse({"type": "step_fail", "step": "software", "message": f"✗ Falha: {str(e)[:100]}"})
             failed_steps.append("software")
-            first_error = first_error or str(e)
+            first_error = first_error or e
             total_fail += 1
 
         # ---- DONE ----
@@ -764,7 +764,7 @@ def _collect_stream_linux(host_id: int, host, db: Session):
             else:
                 err_msg = (f"Falha na coleta após conectar: {total_fail} bloco(s) falharam "
                            f"({', '.join(failed_steps)}): {first_error or ''}")
-                record_collect_error(host_end, "unexpected",
+                record_collect_error(host_end, classify_connect_error(first_error),
                                      scrub_secrets(err_msg, collect_error_secrets(db)), source="manual")
 
         log_activity(db,
@@ -928,7 +928,7 @@ def _collect_stream_winrm(host_id: int, host, db: Session):
         except Exception as e:
             yield sse({"type": "step_fail", "step": "hardware", "message": f"✗ Falha: {str(e)[:100]}"})
             failed_steps.append("hardware")
-            first_error = first_error or str(e)
+            first_error = first_error or e
             total_fail += 1
 
         # ---- DISCOS ----
@@ -947,7 +947,7 @@ def _collect_stream_winrm(host_id: int, host, db: Session):
         except Exception as e:
             yield sse({"type": "step_fail", "step": "disks", "message": f"✗ Falha: {str(e)[:100]}"})
             failed_steps.append("disks")
-            first_error = first_error or str(e)
+            first_error = first_error or e
             total_fail += 1
 
         # ---- REDE ----
@@ -968,7 +968,7 @@ def _collect_stream_winrm(host_id: int, host, db: Session):
             db.rollback()
             yield sse({"type": "step_fail", "step": "network", "message": f"✗ Falha: {str(e)[:100]}"})
             failed_steps.append("network")
-            first_error = first_error or str(e)
+            first_error = first_error or e
             total_fail += 1
 
         # ---- IP CONFIRMADO ----
@@ -994,6 +994,7 @@ def _collect_stream_winrm(host_id: int, host, db: Session):
             # (registros A múltiplos/DNS mudando podem levar a outra máquina).
             require_host_identity(lic_session, host.hostname, target)
             licenses = []
+            license_failures = []
             for ps_func, label in [(_ps_windows_license, "windows"), (_ps_office_license, "office")]:
                 try:
                     raw = _run_ps_with_timeout(lic_session, ps_func(), label=f"license-{label}", timeout_sec=20)
@@ -1005,16 +1006,25 @@ def _collect_stream_winrm(host_id: int, host, db: Session):
                             licenses.append(parsed)
                     yield sse({"type": "step_progress", "step": "licenses", "message": f"  ✓ licença {label} OK"})
                 except TimeoutError as te:
+                    license_failures.append(label)
+                    first_error = first_error or te
                     yield sse({"type": "step_progress", "step": "licenses", "message": f"  ⏱ licença {label}: timeout"})
                 except Exception as ee:
+                    license_failures.append(label)
+                    first_error = first_error or ee
                     yield sse({"type": "step_progress", "step": "licenses", "message": f"  ⚠ licença {label}: {str(ee)[:60]}"})
             db.query(HostLicense).filter(HostLicense.host_id == host_id_val).delete()
             for lic in licenses:
                 db.add(HostLicense(host_id=host_id_val, product=lic.get("product", "windows"), edition=lic.get("edition"), version=lic.get("version"), channel=lic.get("channel"), license_status=lic.get("license_status"), partial_product_key=lic.get("partial_product_key"), oem_key_found=lic.get("oem_key_found"), click_to_run=lic.get("click_to_run"), detection_method=lic.get("detection_method"), updated_at=now))
             db.commit()
             lic_summary = ", ".join(f"{l.get('product','?')}={l.get('license_status','?')}" for l in licenses)
-            yield sse({"type": "step_ok", "step": "licenses", "message": f"✓ {len(licenses)} licença(s): {lic_summary}"})
-            total_success += 1
+            if license_failures:
+                failed_steps.append("licenses")
+                total_fail += 1
+                yield sse({"type": "step_fail", "step": "licenses", "message": f"✗ Falha nas licenças: {', '.join(license_failures)}"})
+            else:
+                yield sse({"type": "step_ok", "step": "licenses", "message": f"✓ {len(licenses)} licença(s): {lic_summary}"})
+                total_success += 1
         except HostIdentityError as e:
             # Segunda sessão (licenças) caiu em outra máquina: identidade
             # divergente é o motivo do erro, não "erro inesperado" (issue #7).
@@ -1025,12 +1035,12 @@ def _collect_stream_winrm(host_id: int, host, db: Session):
             db.commit()
             yield sse({"type": "step_fail", "step": "licenses", "message": f"✗ Identidade não confirmada: {str(e)[:100]}"})
             failed_steps.append("licenses")
-            first_error = first_error or str(e)
+            first_error = first_error or e
             total_fail += 1
         except Exception as e:
             yield sse({"type": "step_fail", "step": "licenses", "message": f"✗ Falha: {str(e)[:100]}"})
             failed_steps.append("licenses")
-            first_error = first_error or str(e)
+            first_error = first_error or e
             total_fail += 1
 
         # ---- SOFTWARE ----
@@ -1048,7 +1058,7 @@ def _collect_stream_winrm(host_id: int, host, db: Session):
         except Exception as e:
             yield sse({"type": "step_fail", "step": "software", "message": f"✗ Falha: {str(e)[:100]}"})
             failed_steps.append("software")
-            first_error = first_error or str(e)
+            first_error = first_error or e
             total_fail += 1
 
         # ---- ACESSO REMOTO (AnyDesk + UltraVNC separados) ----
@@ -1103,7 +1113,7 @@ def _collect_stream_winrm(host_id: int, host, db: Session):
         except Exception as e:
             yield sse({"type": "step_fail", "step": "remote_access", "message": f"✗ Falha: {str(e)[:100]}"})
             failed_steps.append("remote_access")
-            first_error = first_error or str(e)
+            first_error = first_error or e
             total_fail += 1
 
         # ---- DONE ----
@@ -1120,7 +1130,7 @@ def _collect_stream_winrm(host_id: int, host, db: Session):
             elif not identity_recorded:
                 err_msg = (f"Falha na coleta após conectar: {total_fail} bloco(s) falharam "
                            f"({', '.join(failed_steps)}): {first_error or ''}")
-                record_collect_error(host_end, "unexpected",
+                record_collect_error(host_end, classify_connect_error(first_error),
                                      scrub_secrets(err_msg, collect_error_secrets(db)), source="manual")
 
         # Activity log
