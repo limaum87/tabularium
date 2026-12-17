@@ -1175,6 +1175,33 @@ def _migrate_db():
     except Exception as e:
         print(f"[migration] Erro ao criar host_distro: {e}")
 
+    # Issue #8 — novo tipo de atividade (ações WinRM abortadas por identidade não
+    # confirmada). Só acrescenta o valor ao final do ENUM (aditivo e idempotente);
+    # se o ENUM do banco tiver valor fora de ACTIVITY_TYPES, não mexe.
+    try:
+        from app.core.database import ACTIVITY_TYPES
+        inspector = sqlalchemy.inspect(engine)
+        if 'activity_log' in set(inspector.get_table_names()):
+            col = next((c for c in inspector.get_columns('activity_log')
+                        if c['name'] == 'activity_type'), None)
+            enums = list(getattr(col['type'], 'enums', None) or []) if col else []
+            if enums and 'identity_not_confirmed' not in enums:
+                if set(enums) <= set(ACTIVITY_TYPES):
+                    values = ", ".join(f"'{v}'" for v in ACTIVITY_TYPES)
+                    conn = engine.connect()
+                    try:
+                        conn.execute(sqlalchemy.text(
+                            f"ALTER TABLE activity_log MODIFY COLUMN activity_type ENUM({values}) NOT NULL"
+                        ))
+                        conn.commit()
+                        print("[migration] Adicionado identity_not_confirmed em activity_log.activity_type")
+                    finally:
+                        conn.close()
+                else:
+                    print("[migration] activity_log.activity_type com valores desconhecidos — migração não aplicada")
+    except Exception as e:
+        print(f"[migration] Erro ao migrar activity_log (issue #8): {e}")
+
 
 def _seed_admin():
     db = SessionLocal()

@@ -1501,9 +1501,14 @@ def action_ping(host_id: int, db: Session = Depends(get_db), _=Depends(get_curre
 
 @router.post("/{host_id}/action/test-winrm")
 def action_test_winrm(host_id: int, db: Session = Depends(get_db), _=Depends(get_current_user)):
-    """Testa conexão WinRM com o host usando credenciais das settings."""
+    """Testa conexão WinRM com o host usando credenciais das settings.
+
+    Issue #8: confere a identidade da máquina na própria sessão WinRM antes de
+    considerar sucesso — host obsoleto (DNS apontando para outra máquina) não
+    volta a parecer vivo.
+    """
     try:
-        import winrm
+        import winrm  # noqa: F401
     except ImportError:
         raise HTTPException(status_code=500, detail="Biblioteca pywinrm não instalada")
 
@@ -1511,33 +1516,22 @@ def action_test_winrm(host_id: int, db: Session = Depends(get_db), _=Depends(get
     if not host:
         raise HTTPException(status_code=404, detail="Host não encontrado")
 
-    from app.core.database import Setting
-    winrm_user = db.query(Setting).filter(Setting.key == "username", Setting.category == "winrm").first()
-    winrm_pass = db.query(Setting).filter(Setting.key == "password", Setting.category == "winrm").first()
-    winrm_scheme = db.query(Setting).filter(Setting.key == "scheme", Setting.category == "winrm").first()
-    winrm_port = db.query(Setting).filter(Setting.key == "port", Setting.category == "winrm").first()
-    dns_search = db.query(Setting).filter(Setting.key == "search_domain", Setting.category == "dns").first()
+    from app.collector.winrm_collect import (
+        _get_settings, _make_fqdn, _connect, require_host_identity, HostIdentityError,
+    )
 
-    if not winrm_user or not winrm_pass:
+    cfg = _get_settings(db)
+    if not cfg:
         return {"success": False, "message": "Credenciais WinRM não configuradas. Vá em Configurações.", "hostname": host.hostname}
 
-    scheme = winrm_scheme.value if winrm_scheme else "http"
-    port = int(winrm_port.value) if winrm_port else 5985
-
     # Monta FQDN se hostname não contém ponto
-    target_host = host.hostname
-    search = dns_search.value.strip() if dns_search and dns_search.value else ""
-    if "." not in target_host and search:
-        target_host = f"{target_host}.{search}"
+    target_host = _make_fqdn(host.hostname, cfg.get("search", ""))
 
     try:
-        endpoint = f"{scheme}://{target_host}:{port}"
-        session = winrm.Session(
-            endpoint,
-            auth=(winrm_user.value, winrm_pass.value),
-            transport="ntlm",
-            server_cert_validation="ignore",
-        )
+        session = _connect(target_host, cfg, operation_timeout_sec=15, read_timeout_sec=20)
+        # Issue #8: identidade da máquina antes de qualquer sucesso (hostname = IP
+        # também cai aqui: identidade não confirmável, sem ação)
+        require_host_identity(session, host.hostname, target_host)
         result = session.run_ps("Write-Output 'OK'")
         stdout = result.std_out.decode("utf-8", errors="replace").strip()
         # Atualiza status e last_seen
@@ -1550,6 +1544,30 @@ def action_test_winrm(host_id: int, db: Session = Depends(get_db), _=Depends(get
             "success": True,
             "message": f"WinRM OK — resposta: {stdout}",
             "hostname": host.hostname,
+        }
+    except HostIdentityError as e:
+        # Issue #8: identidade não confirmada — falha com o motivo, sem tocar em
+        # status, last_seen ou so_type (o host não pode voltar a parecer vivo).
+        msg = f"Identidade não confirmada — teste WinRM abortado: {e}"
+        log_activity(
+            db, activity_type="identity_not_confirmed", hostname=host.hostname, host_id=host_id,
+            status="error", message=msg,
+            details={
+                "action": "test_winrm",
+                "requested": e.requested,
+                "resolved_ip": e.resolved_ip,
+                "remote_name": e.remote_name,
+                "reason": e.category,
+            },
+            source="manual",
+        )
+        db.commit()
+        return {
+            "success": False,
+            "message": msg,
+            "hostname": host.hostname,
+            "identity_confirmed": False,
+            "reason": e.category,
         }
     except Exception as e:
         # Atualiza status se falhou
@@ -1623,6 +1641,44 @@ def action_enable_winrm(host_id: int, db: Session = Depends(get_db), _=Depends(g
 
     # Debug de credenciais (sem mostrar senha)
     debug_creds = f"domain={domain}, user={user}, host={target_host}"
+
+    # Issue #8: identidade confirmada por SMB (canal que não depende do WinRM)
+    # ANTES de executar qualquer coisa remotamente. Hostname cadastrado só por
+    # IP, nome divergente, SMB inacessível ou credencial recusada = aborta sem
+    # rodar PsExec/WMI/SMBExec.
+    from app.collector.winrm_collect import confirm_identity_smb, HostIdentityError
+    try:
+        confirm_identity_smb(target_host, host.hostname, user, password, domain)
+    except HostIdentityError as e:
+        msg = scrub_secrets(
+            f"Identidade não confirmada — nada foi executado em {target_host}: {e}",
+            collect_error_secrets(db),
+        )
+        log_activity(
+            db, activity_type="identity_not_confirmed", hostname=host.hostname, host_id=host_id,
+            status="error", message=msg,
+            details={
+                "action": "enable_winrm",
+                "requested": e.requested,
+                "resolved_ip": e.resolved_ip,
+                "remote_name": e.remote_name,
+                "reason": e.category,
+            },
+            source="manual",
+        )
+        db.commit()
+        return {
+            "success": False,
+            "message": msg,
+            "hostname": host.hostname,
+            "identity_confirmed": False,
+            "reason": e.category,
+            "debug": [
+                f"Credenciais: {debug_creds}",
+                f"Target: {target_host}",
+                "Ação remota (PsExec/WMI/SMBExec): não executada",
+            ],
+        }
 
     # Script PowerShell para habilitar WinRM
     ps_script = (

@@ -300,6 +300,115 @@ def require_host_identity(session, expected_hostname, target=None):
     return remote_name
 
 
+def _smb_connection(target, timeout_sec):
+    """Cria a conexão SMB (impacket) usada na confirmação de identidade.
+
+    Isolada numa função própria para permitir teste sem rede real.
+    """
+    from impacket.smbconnection import SMBConnection
+    return SMBConnection(target, target, sess_port=445, timeout=timeout_sec)
+
+
+def _smb_remote_names(conn):
+    """Nomes que o próprio servidor SMB informou no desafio NTLM (AV pairs).
+
+    Ordem: DNS hostname (FQDN ou curto) e depois o nome NetBIOS.
+    """
+    names = []
+    for getter in ("getServerDNSHostName", "getServerName"):
+        try:
+            value = getattr(conn, getter)()
+        except Exception:
+            value = None
+        if value and str(value).strip() and str(value).strip() not in names:
+            names.append(str(value).strip())
+    return names
+
+
+def confirm_identity_smb(target, expected_hostname, username, password, domain="",
+                         timeout_sec=6):
+    """Confere a identidade da máquina remota por SMB (impacket), canal que não
+    depende do WinRM — usado antes de qualquer execução remota (issue #8).
+
+    - Hostname cadastrado é IP → HostIdentityError (identity_ip).
+    - SMB inacessível, credencial recusada, prazo esgotado ou nome não
+      informado → HostIdentityError (identity_unreadable): sem confirmação,
+      sem ação.
+    - Nome do servidor SMB difere do cadastrado → HostIdentityError
+      (identity_mismatch) com nome pedido, IP resolvido e nome encontrado.
+
+    Roda numa thread daemon com prazo total de timeout_sec + 1: DNS lento no
+    impacket não segura a rota além disso. Retorna o nome remoto confirmado.
+    A senha nunca entra nas mensagens.
+    """
+    import queue as queue_mod
+    import threading
+
+    _abort_if_hostname_is_ip(expected_hostname)
+
+    outcome = queue_mod.Queue()
+
+    def _worker():
+        conn = None
+        try:
+            conn = _smb_connection(target, timeout_sec)
+            conn.login(username, password, domain)
+            outcome.put(("names", _smb_remote_names(conn)))
+        except Exception as exc:
+            outcome.put(("error", exc))
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    t = threading.Thread(target=_worker, daemon=True)
+    t.start()
+    t.join(timeout_sec + 1)
+    if t.is_alive():
+        raise HostIdentityError(
+            f"Prazo esgotado ao confirmar a identidade de {expected_hostname} via SMB ({target}); "
+            "operação abortada.",
+            category="identity_unreadable", requested=expected_hostname,
+        )
+
+    kind, payload = outcome.get()
+    if kind == "error":
+        reason = f"{type(payload).__name__}: {str(payload)[:160]}"
+        raise HostIdentityError(
+            f"Não foi possível confirmar a identidade de {expected_hostname} via SMB ({target}) — "
+            f"{reason}. Operação abortada.",
+            category="identity_unreadable", requested=expected_hostname,
+        )
+
+    names = payload or []
+    if any(names_match(expected_hostname, n) for n in names):
+        return names[0]
+
+    resolved = resolve_ip(target) if target else None
+    found = names[0] if names else None
+    if found is None:
+        raise HostIdentityError(
+            f"O servidor SMB em {target} não informou nome de máquina; identidade de "
+            f"{expected_hostname} não confirmada — operação abortada.",
+            category="identity_unreadable", requested=expected_hostname, resolved_ip=resolved,
+        )
+    if resolved:
+        msg = (f"Nome {expected_hostname} resolve para IP {resolved}, cuja máquina responde por SMB "
+               f"como {found} — registro DNS desatualizado. Operação abortada.")
+    else:
+        msg = (f"Nome {expected_hostname} responde por SMB como {found} — "
+               "registro DNS desatualizado. Operação abortada.")
+    raise HostIdentityError(
+        msg,
+        category="identity_mismatch",
+        requested=expected_hostname,
+        resolved_ip=resolved,
+        remote_name=found,
+    )
+
+
 # ---- Scripts PowerShell (mesmos do collector) ----
 
 def _ps_hardware():

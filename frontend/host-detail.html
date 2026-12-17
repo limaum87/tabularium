@@ -588,18 +588,20 @@
                 if (data.success) {
                     let debugHtml = '';
                     if (data.debug && data.debug.length > 0) {
-                        debugHtml = `<div style="margin-top:6px;font-size:11px;color:var(--text-muted);font-family:var(--font-mono);background:var(--bg-dark,#1a1a2e);padding:6px 10px;border-radius:4px;">${data.debug.map(d => `<div>${d}</div>`).join('')}</div>`;
+                        debugHtml = `<div style="margin-top:6px;font-size:11px;color:var(--text-muted);font-family:var(--font-mono);background:var(--bg-dark,#1a1a2e);padding:6px 10px;border-radius:4px;">${data.debug.map(d => `<div>${esc(d)}</div>`).join('')}</div>`;
                     }
-                    resultEl.innerHTML = `<div class="action-result success">✓ ${data.message}${debugHtml}</div>`;
+                    resultEl.innerHTML = `<div class="action-result success">✓ ${esc(data.message)}${debugHtml}</div>`;
                 } else {
                     let debugHtml = '';
                     if (data.debug && data.debug.length > 0) {
-                        debugHtml = `<div style="margin-top:6px;font-size:11px;color:var(--text-muted);font-family:var(--font-mono);background:var(--bg-dark,#1a1a2e);padding:6px 10px;border-radius:4px;">${data.debug.map(d => `<div>${d}</div>`).join('')}</div>`;
+                        debugHtml = `<div style="margin-top:6px;font-size:11px;color:var(--text-muted);font-family:var(--font-mono);background:var(--bg-dark,#1a1a2e);padding:6px 10px;border-radius:4px;">${data.debug.map(d => `<div>${esc(d)}</div>`).join('')}</div>`;
                     }
-                    resultEl.innerHTML = `<div class="action-result error">✗ ${data.message}${debugHtml}</div>`;
+                    // Mensagem de ação pode conter o nome da máquina remota (checagem
+                    // de identidade) — não confiável: escapa antes do innerHTML.
+                    resultEl.innerHTML = `<div class="action-result error">✗ ${esc(data.message)}${debugHtml}</div>`;
                 }
             } catch (err) {
-                resultEl.innerHTML = `<div class="action-result error">✗ ${err.message}</div>`;
+                resultEl.innerHTML = `<div class="action-result error">✗ ${esc(err.message)}</div>`;
             }
 
             if (actionBtn) {

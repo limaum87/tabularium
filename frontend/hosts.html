@@ -673,21 +673,23 @@
                 if (data.success) {
                     let debugHtml = '';
                     if (data.debug && data.debug.length > 0) {
-                        debugHtml = `<div style="margin-top:4px;font-size:10px;color:var(--text-muted);font-family:var(--font-mono);background:var(--bg-dark,#1a1a2e);padding:4px 8px;border-radius:3px;">${data.debug.map(d => `<div>${d}</div>`).join('')}</div>`;
+                        debugHtml = `<div style="margin-top:4px;font-size:10px;color:var(--text-muted);font-family:var(--font-mono);background:var(--bg-dark,#1a1a2e);padding:4px 8px;border-radius:3px;">${data.debug.map(d => `<div>${esc(d)}</div>`).join('')}</div>`;
                     }
-                    resultCell.innerHTML = `<div class="action-result success">✓ ${data.message}${debugHtml}</div>`;
+                    resultCell.innerHTML = `<div class="action-result success">✓ ${esc(data.message)}${debugHtml}</div>`;
                     if (action === 'collect') {
                         setTimeout(() => { loadHosts(); }, 2000);
                     }
                 } else {
                     let debugHtml = '';
                     if (data.debug && data.debug.length > 0) {
-                        debugHtml = `<div style="margin-top:4px;font-size:10px;color:var(--text-muted);font-family:var(--font-mono);background:var(--bg-dark,#1a1a2e);padding:4px 8px;border-radius:3px;">${data.debug.map(d => `<div>${d}</div>`).join('')}</div>`;
+                        debugHtml = `<div style="margin-top:4px;font-size:10px;color:var(--text-muted);font-family:var(--font-mono);background:var(--bg-dark,#1a1a2e);padding:4px 8px;border-radius:3px;">${data.debug.map(d => `<div>${esc(d)}</div>`).join('')}</div>`;
                     }
-                    resultCell.innerHTML = `<div class="action-result error">✗ ${data.message}${debugHtml}</div>`;
+                    // Mensagem de ação pode conter o nome da máquina remota (checagem
+                    // de identidade) — não confiável: escapa antes do innerHTML.
+                    resultCell.innerHTML = `<div class="action-result error">✗ ${esc(data.message)}${debugHtml}</div>`;
                 }
             } catch (err) {
-                resultCell.innerHTML = `<div class="action-result error">✗ ${err.message}</div>`;
+                resultCell.innerHTML = `<div class="action-result error">✗ ${esc(err.message)}</div>`;
             }
 
             setTimeout(() => { resultRow.style.display = 'none'; }, 15000);

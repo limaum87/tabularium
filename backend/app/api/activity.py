@@ -168,6 +168,7 @@ def activity_summary(db: Session = Depends(get_db), _=Depends(get_current_user))
         {"type": "ping_single", "label": "Ping Individual", "icon": "📡"},
         {"type": "winrm_test", "label": "Teste WinRM", "icon": "🔌"},
         {"type": "winrm_enable", "label": "Ativação WinRM", "icon": "⚡"},
+        {"type": "identity_not_confirmed", "label": "Identidade Não Confirmada", "icon": "🛡"},
         {"type": "host_created", "label": "Host Criado", "icon": "➕"},
     ]
 
