@@ -76,8 +76,12 @@ case "$cmd" in
     exit 1
     ;;
   seed)
+    ensure_env
+    # O checkin exige Authorization: Bearer <COLLECTOR_API_TOKEN>; o seed roda no
+    # host, então o token vem do .env da stack (via variável, sem imprimi-lo).
     # seed_demo.py só lê --api quando há mais de 3 argumentos; o '--' extra é proposital.
-    python3 backend/scripts/seed_demo.py --api "$url" --
+    COLLECTOR_API_TOKEN=$(sed -n 's/^COLLECTOR_API_TOKEN=//p' "$envfile" | tail -n1) \
+      python3 backend/scripts/seed_demo.py --api "$url" --
     ;;
   url)  echo "$url" ;;
   logs) ensure_env; dc logs --tail "${TAIL:-200}" backend ;;

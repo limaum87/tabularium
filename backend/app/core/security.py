@@ -1,7 +1,8 @@
+import hmac
 from datetime import datetime, timedelta
 from jose import JWTError, jwt
 from passlib.context import CryptContext
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, Header, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer, APIKeyHeader
 from sqlalchemy.orm import Session
 
@@ -52,6 +53,49 @@ def get_current_user(token: str = Depends(oauth2_scheme)) -> dict:
     if "sub" not in payload:
         raise HTTPException(status_code=401, detail="Token malformado")
     return payload
+
+
+# ---- Token do collector (checkin) ----
+
+# Valor padrão de COLLECTOR_API_TOKEN em config.py: se o backend subir sem
+# configurar o token, o checkin fica fechado em vez de aberto.
+COLLECTOR_TOKEN_PLACEHOLDER = "token-do-collector"
+
+
+def require_collector_token(authorization: str | None = Header(None)) -> None:
+    """Exige `Authorization: Bearer <COLLECTOR_API_TOKEN>` no checkin do collector.
+
+    - header ausente/malformado ou token errado → 401;
+    - COLLECTOR_API_TOKEN vazio ou igual ao padrão → 503 (rota fechada).
+    Comparação em tempo constante; o token nunca é logado.
+    """
+    provided = ""
+    if authorization:
+        scheme, _, value = authorization.partition(" ")
+        if scheme.lower() == "bearer":
+            provided = value.strip()
+    if not provided:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Token do collector ausente",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    expected = (settings.COLLECTOR_API_TOKEN or "").strip()
+    if not expected or hmac.compare_digest(
+        expected.encode("utf-8"), COLLECTOR_TOKEN_PLACEHOLDER.encode("utf-8")
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="COLLECTOR_API_TOKEN não configurado no servidor",
+        )
+
+    if not hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8")):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Token do collector inválido",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
 
 
 def require_role(*roles: str):

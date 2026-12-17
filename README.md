@@ -87,8 +87,10 @@ Endpoints liberados (somente leitura): `GET /api/hosts`, `/api/hosts/legacy`, `/
 
 ```bash
 pip install requests
-python backend/scripts/seed_demo.py
+COLLECTOR_API_TOKEN=<mesmo valor do backend> python backend/scripts/seed_demo.py
 ```
+
+O seed faz `POST /api/hosts/checkin`, que exige `Authorization: Bearer <COLLECTOR_API_TOKEN>`. O token pode vir da variável de ambiente `COLLECTOR_API_TOKEN` ou de `--token <valor>`.
 
 ---
 
@@ -323,7 +325,7 @@ tabularium/
 |---|---|---|
 | GET | `/api/hosts` | Lista hosts ativos |
 | GET | `/api/hosts/{id}` | Detalhe completo do host |
-| POST | `/api/hosts/checkin` | Checkin do collector |
+| POST | `/api/hosts/checkin` | Checkin do collector (exige `Authorization: Bearer <COLLECTOR_API_TOKEN>`) |
 | POST | `/api/hosts/ping-sweep` | Ping em todos os hosts |
 | POST | `/api/hosts/{id}/action/ping` | Testa ping com diagnóstico |
 | POST | `/api/hosts/{id}/action/test-winrm` | Testa conexão WinRM |
