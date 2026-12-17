@@ -188,22 +188,27 @@ class PurchasedLicense(Base):
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 
+# Tipos de atividade do log. A ordem é a do ENUM no MySQL: nunca remover nem
+# reordenar — só acrescentar ao final, com a migração em _migrate_db() (main.py).
+ACTIVITY_TYPES = (
+    "collector_checkin",
+    "manual_collect",
+    "discovery_run",
+    "discovery_import",
+    "ping_sweep",
+    "ping_single",
+    "winrm_test",
+    "winrm_enable",
+    "host_created",
+    "identity_not_confirmed",  # issue #8 — ação WinRM abortada por identidade não confirmada
+)
+
+
 class ActivityLog(Base):
     __tablename__ = "activity_log"
 
     id = Column(Integer, primary_key=True, autoincrement=True)
-    activity_type = Column(Enum(
-        "collector_checkin",
-        "manual_collect",
-        "discovery_run",
-        "discovery_import",
-        "ping_sweep",
-        "ping_single",
-        "winrm_test",
-        "winrm_enable",
-        "host_created",
-        name="activity_type",
-    ), nullable=False, index=True)
+    activity_type = Column(Enum(*ACTIVITY_TYPES, name="activity_type"), nullable=False, index=True)
     hostname = Column(String(255), nullable=True, index=True)
     host_id = Column(Integer, nullable=True)
     status = Column(String(50), nullable=True)

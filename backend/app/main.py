@@ -1,3 +1,4 @@
+import re
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
@@ -1046,6 +1047,36 @@ async def lifespan(app: FastAPI):
         _vuln_sync_task.cancel()
 
 
+_SAFE_ENUM_VALUE = re.compile(r"[A-Za-z0-9_]+")
+
+
+def _enum_add_value_ddl(table, column_name, column_info, new_value):
+    """DDL para acrescentar `new_value` no FIM do ENUM de uma coluna, preservando
+    a lista e a ordem atuais (inclusive valores desconhecidos). Issue #8.
+
+    `column_info` é o dict de sqlalchemy.inspect().get_columns(). Retorna None
+    quando não há o que fazer (valor já existe) ou quando não é seguro migrar
+    (algum valor fora de [A-Za-z0-9_], que não dá para interpolar com segurança).
+    """
+    info = column_info or {}
+    enums = list(getattr(info.get('type'), 'enums', None) or [])
+    if not enums or new_value in enums:
+        return None
+    if not _SAFE_ENUM_VALUE.fullmatch(str(new_value or "")):
+        return None
+    if not all(_SAFE_ENUM_VALUE.fullmatch(v or "") for v in enums):
+        return None
+    values = ", ".join("'" + v + "'" for v in enums + [new_value])
+    null_sql = "NULL" if info.get('nullable') else "NOT NULL"
+    default = info.get('default')
+    default_sql = ""
+    if isinstance(default, str):
+        default = default.strip("'")
+        if _SAFE_ENUM_VALUE.fullmatch(default):
+            default_sql = f" DEFAULT '{default}'"
+    return f"ALTER TABLE {table} MODIFY COLUMN {column_name} ENUM({values}) {null_sql}{default_sql}"
+
+
 def _migrate_db():
     """Aplica migrations pendentes (ALTER TABLE para novas colunas)."""
     import sqlalchemy
@@ -1161,6 +1192,32 @@ def _migrate_db():
             print("[migration] Tabela host_distro criada")
     except Exception as e:
         print(f"[migration] Erro ao criar host_distro: {e}")
+
+    # Issue #8 — novo tipo de atividade (ações WinRM abortadas por identidade não
+    # confirmada). Acrescenta SÓ o novo valor no fim do ENUM, preservando lista e
+    # ordem atuais (inclusive valores desconhecidos); aditivo e idempotente. Se
+    # não der para migrar, as rotas degradam para o tipo da ação (_log_identity_abort).
+    try:
+        inspector = sqlalchemy.inspect(engine)
+        if 'activity_log' in set(inspector.get_table_names()):
+            col = next((c for c in inspector.get_columns('activity_log')
+                        if c['name'] == 'activity_type'), None)
+            ddl = _enum_add_value_ddl('activity_log', 'activity_type', col, 'identity_not_confirmed')
+            if ddl:
+                conn = engine.connect()
+                try:
+                    conn.execute(sqlalchemy.text(ddl))
+                    conn.commit()
+                    print("[migration] Adicionado identity_not_confirmed em activity_log.activity_type")
+                finally:
+                    conn.close()
+            elif col is not None:
+                enums = list(getattr(col['type'], 'enums', None) or [])
+                if enums and 'identity_not_confirmed' not in enums:
+                    print("[migration] activity_log.activity_type com valores fora do padrão — "
+                          "novo tipo não adicionado; a atividade degrada para o tipo da ação")
+    except Exception as e:
+        print(f"[migration] Erro ao migrar activity_log (issue #8): {e}")
 
     # Issue #11 — limpeza de órfãos deixados por exclusões antigas de host nas
     # tabelas de patches/updates/status/distro (não têm FK). Só essas 4 tabelas;

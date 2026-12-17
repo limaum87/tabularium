@@ -300,6 +300,132 @@ def require_host_identity(session, expected_hostname, target=None):
     return remote_name
 
 
+def _smb_connection(target, ip, timeout_sec):
+    """Cria a conexão SMB (impacket) usada na confirmação de identidade.
+
+    `target` é o nome cadastrado (usado como remoteName/SPN) e `ip` é o
+    endereço já resolvido — a conexão vai para esse IP, sem nova resolução DNS.
+    Isolada numa função própria para permitir teste sem rede real.
+    """
+    from impacket.smbconnection import SMBConnection
+    return SMBConnection(target, ip, sess_port=445, timeout=timeout_sec)
+
+
+def _smb_remote_names(conn):
+    """Nomes que o próprio servidor SMB informou no desafio NTLM (AV pairs).
+
+    Ordem: DNS hostname (FQDN ou curto) e depois o nome NetBIOS.
+    """
+    names = []
+    for getter in ("getServerDNSHostName", "getServerName"):
+        try:
+            value = getattr(conn, getter)()
+        except Exception:
+            value = None
+        if value and str(value).strip() and str(value).strip() not in names:
+            names.append(str(value).strip())
+    return names
+
+
+def _smb_names_at(target, ip, username, password, domain, timeout_sec):
+    """Conecta por SMB no IP indicado, autentica e devolve os nomes informados
+    pelo servidor. Prazo total de timeout_sec + 1 (thread daemon): DNS/connect
+    lento dentro do impacket não segura a rota além disso.
+
+    Propaga a exceção da conexão/login e TimeoutError se o prazo estourar.
+    """
+    import queue as queue_mod
+    import threading
+
+    outcome = queue_mod.Queue()
+
+    def _worker():
+        conn = None
+        try:
+            conn = _smb_connection(target, ip, timeout_sec)
+            conn.login(username, password, domain)
+            outcome.put(("names", _smb_remote_names(conn)))
+        except Exception as exc:
+            outcome.put(("error", exc))
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    t = threading.Thread(target=_worker, daemon=True)
+    t.start()
+    t.join(timeout_sec + 1)
+    if t.is_alive():
+        raise TimeoutError(f"Prazo esgotado ({timeout_sec}s) na conexão SMB")
+
+    kind, payload = outcome.get()
+    if kind == "error":
+        raise payload
+    return payload or []
+
+
+def confirm_identity_smb(target, expected_hostname, username, password, domain="",
+                         timeout_sec=6):
+    """Confere a identidade da máquina remota por SMB (impacket), canal que não
+    depende do WinRM — usado antes de qualquer execução remota (issue #8).
+
+    A resolução DNS é feita UMA vez (`resolve_ips`, com prazo) e a conexão SMB
+    vai para cada candidato por IP; o retorno é (nome confirmado, ip validado) —
+    o chamador deve apontar os executores para esse IP, sem nova resolução.
+
+    - Hostname cadastrado é IP → HostIdentityError (identity_ip).
+    - DNS sem candidatos, SMB inacessível, credencial recusada, prazo esgotado
+      ou nome não informado → HostIdentityError (identity_unreadable): sem
+      confirmação, sem ação.
+    - Nome do servidor SMB difere do cadastrado → HostIdentityError
+      (identity_mismatch) com nome pedido, IP validado e nome encontrado
+      (aborta sem tentar outros candidatos).
+
+    A senha nunca entra nas mensagens.
+    """
+    _abort_if_hostname_is_ip(expected_hostname)
+
+    candidates = resolve_ips(target)
+    if not candidates:
+        raise HostIdentityError(
+            f"Não foi possível resolver {target} no DNS para confirmar a identidade de "
+            f"{expected_hostname}; operação abortada.",
+            category="identity_unreadable", requested=expected_hostname,
+        )
+
+    reasons = []
+    for candidate in candidates:
+        try:
+            names = _smb_names_at(target, candidate, username, password, domain, timeout_sec)
+        except Exception as exc:
+            reasons.append(f"{candidate}: {type(exc).__name__}: {str(exc)[:140]}")
+            continue
+        found = names[0] if names else None
+        if found is None:
+            reasons.append(f"{candidate}: o servidor SMB não informou nome de máquina")
+            continue
+        if not any(names_match(expected_hostname, n) for n in names):
+            raise HostIdentityError(
+                f"Nome {expected_hostname} resolve para IP {candidate}, cuja máquina responde por "
+                f"SMB como {found} — registro DNS desatualizado. Operação abortada.",
+                category="identity_mismatch",
+                requested=expected_hostname,
+                resolved_ip=candidate,
+                remote_name=found,
+            )
+        return found, candidate
+
+    raise HostIdentityError(
+        f"Não foi possível confirmar a identidade de {expected_hostname} via SMB "
+        f"({', '.join(candidates)}) — {'; '.join(reasons)[:300]}. Operação abortada.",
+        category="identity_unreadable",
+        requested=expected_hostname,
+        resolved_ip=candidates[0],
+    )
+
+
 # ---- Scripts PowerShell (mesmos do collector) ----
 
 def _ps_hardware():
