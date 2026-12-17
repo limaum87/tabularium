@@ -1175,6 +1175,29 @@ def _migrate_db():
     except Exception as e:
         print(f"[migration] Erro ao criar host_distro: {e}")
 
+    # Issue #11 — limpeza de órfãos deixados por exclusões antigas de host nas
+    # tabelas de patches/updates/status/distro (não têm FK). Só essas 4 tabelas;
+    # activity_log é auditoria e nunca é tocado. Idempotente e tolera tabela
+    # ausente (banco novo).
+    try:
+        tables = set(sqlalchemy.inspect(engine).get_table_names())
+        if 'hosts' in tables:
+            for table in ('host_patches', 'host_pending_updates', 'host_patch_status', 'host_distro'):
+                if table not in tables:
+                    continue
+                conn = engine.connect()
+                try:
+                    result = conn.execute(sqlalchemy.text(
+                        f"DELETE FROM {table} WHERE host_id NOT IN (SELECT id FROM hosts)"
+                    ))
+                    conn.commit()
+                    if result.rowcount:
+                        print(f"[migration] Removidos {result.rowcount} órfão(s) de {table}")
+                finally:
+                    conn.close()
+    except Exception as e:
+        print(f"[migration] Erro ao limpar órfãos de patches (issue #11): {e}")
+
 
 def _seed_admin():
     db = SessionLocal()
