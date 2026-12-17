@@ -1499,6 +1499,59 @@ def action_ping(host_id: int, db: Session = Depends(get_db), _=Depends(get_curre
         return {"success": False, "message": f"Erro: {str(e)[:200]}", "hostname": hostname, "resolved_ip": resolved_ip, "debug": debug}
 
 
+# ---- Identidade nas ações WinRM (issue #8) ----
+
+_ACTIVITY_TYPE_SUPPORTED = {}
+
+
+def _activity_type_supported(db: Session, value: str) -> bool:
+    """O ENUM de activity_log.activity_type aceita este valor neste banco?
+
+    Em MySQL o ENUM só aceita os membros existentes (gravar valor novo dá
+    DataError 1265); em SQLite (testes) a coluna é VARCHAR e aceita qualquer
+    valor. Cacheado por engine — a migração só roda no startup.
+    """
+    try:
+        engine = db.get_bind()
+        key = (str(engine.url), value)
+    except Exception:
+        return False
+    if key in _ACTIVITY_TYPE_SUPPORTED:
+        return _ACTIVITY_TYPE_SUPPORTED[key]
+    supported = True
+    try:
+        import sqlalchemy
+        inspector = sqlalchemy.inspect(engine)
+        if 'activity_log' in set(inspector.get_table_names()):
+            col = next((c for c in inspector.get_columns('activity_log')
+                        if c['name'] == 'activity_type'), None)
+            enums = list(getattr(col['type'], 'enums', None) or []) if col else []
+            if enums:
+                supported = value in enums
+    except Exception:
+        supported = False
+    _ACTIVITY_TYPE_SUPPORTED[key] = supported
+    return supported
+
+
+def _log_identity_abort(db: Session, host: Host, host_id: int, action: str,
+                        message: str, details: dict):
+    """Registra a atividade de identidade não confirmada (issue #8).
+
+    Se o ENUM do banco ainda não aceitar `identity_not_confirmed` (migração não
+    aplicada num schema divergente), degrada para o tipo de WinRM da ação com o
+    motivo em `details` — a resposta de identidade nunca se perde num DataError.
+    """
+    if _activity_type_supported(db, "identity_not_confirmed"):
+        activity_type = "identity_not_confirmed"
+    else:
+        activity_type = "winrm_test" if action == "test_winrm" else "winrm_enable"
+        details = {**(details or {}), "identity_not_confirmed": True}
+    log_activity(db, activity_type=activity_type, hostname=host.hostname, host_id=host_id,
+                 status="error", message=message, details=details, source="manual")
+    db.commit()
+
+
 @router.post("/{host_id}/action/test-winrm")
 def action_test_winrm(host_id: int, db: Session = Depends(get_db), _=Depends(get_current_user)):
     """Testa conexão WinRM com o host usando credenciais das settings.
@@ -1549,19 +1602,13 @@ def action_test_winrm(host_id: int, db: Session = Depends(get_db), _=Depends(get
         # Issue #8: identidade não confirmada — falha com o motivo, sem tocar em
         # status, last_seen ou so_type (o host não pode voltar a parecer vivo).
         msg = f"Identidade não confirmada — teste WinRM abortado: {e}"
-        log_activity(
-            db, activity_type="identity_not_confirmed", hostname=host.hostname, host_id=host_id,
-            status="error", message=msg,
-            details={
-                "action": "test_winrm",
-                "requested": e.requested,
-                "resolved_ip": e.resolved_ip,
-                "remote_name": e.remote_name,
-                "reason": e.category,
-            },
-            source="manual",
-        )
-        db.commit()
+        _log_identity_abort(db, host, host_id, "test_winrm", msg, {
+            "action": "test_winrm",
+            "requested": e.requested,
+            "resolved_ip": e.resolved_ip,
+            "remote_name": e.remote_name,
+            "reason": e.category,
+        })
         return {
             "success": False,
             "message": msg,
@@ -1639,34 +1686,36 @@ def action_enable_winrm(host_id: int, db: Session = Depends(get_db), _=Depends(g
         user = parts[0]
         domain = parts[1]
 
-    # Debug de credenciais (sem mostrar senha)
-    debug_creds = f"domain={domain}, user={user}, host={target_host}"
+    # Credencial no formato impacket: domain/user:password@host. NUNCA pode
+    # voltar em mensagem, debug, output ou exceção desta ação — scrub abaixo.
+    if domain:
+        creds = f"{domain}/{user}:{password}@{target_host}"
+    else:
+        creds = f"{user}:{password}@{target_host}"
+    secrets = collect_error_secrets(db) + [creds, f"{user}:{password}", password]
+
+    def scrub(text):
+        return scrub_secrets(text or "", secrets)
 
     # Issue #8: identidade confirmada por SMB (canal que não depende do WinRM)
-    # ANTES de executar qualquer coisa remotamente. Hostname cadastrado só por
-    # IP, nome divergente, SMB inacessível ou credencial recusada = aborta sem
-    # rodar PsExec/WMI/SMBExec.
+    # ANTES de executar qualquer coisa remotamente. Devolve o nome confirmado e
+    # o IP efetivamente conectado — os executores rodam nesse IP (-target-ip),
+    # sem nova resolução DNS. Hostname cadastrado só por IP, nome divergente,
+    # SMB inacessível ou credencial recusada = aborta sem rodar nada.
     from app.collector.winrm_collect import confirm_identity_smb, HostIdentityError
     try:
-        confirm_identity_smb(target_host, host.hostname, user, password, domain)
+        _remote_name, validated_ip = confirm_identity_smb(
+            target_host, host.hostname, user, password, domain
+        )
     except HostIdentityError as e:
-        msg = scrub_secrets(
-            f"Identidade não confirmada — nada foi executado em {target_host}: {e}",
-            collect_error_secrets(db),
-        )
-        log_activity(
-            db, activity_type="identity_not_confirmed", hostname=host.hostname, host_id=host_id,
-            status="error", message=msg,
-            details={
-                "action": "enable_winrm",
-                "requested": e.requested,
-                "resolved_ip": e.resolved_ip,
-                "remote_name": e.remote_name,
-                "reason": e.category,
-            },
-            source="manual",
-        )
-        db.commit()
+        msg = scrub(f"Identidade não confirmada — nada foi executado em {target_host}: {e}")
+        _log_identity_abort(db, host, host_id, "enable_winrm", msg, {
+            "action": "enable_winrm",
+            "requested": e.requested,
+            "resolved_ip": e.resolved_ip,
+            "remote_name": e.remote_name,
+            "reason": e.category,
+        })
         return {
             "success": False,
             "message": msg,
@@ -1674,9 +1723,8 @@ def action_enable_winrm(host_id: int, db: Session = Depends(get_db), _=Depends(g
             "identity_confirmed": False,
             "reason": e.category,
             "debug": [
-                f"Credenciais: {debug_creds}",
-                f"Target: {target_host}",
-                "Ação remota (PsExec/WMI/SMBExec): não executada",
+                f"Alvo: {target_host}",
+                "Identidade: não confirmada por SMB — nenhuma ação remota executada",
             ],
         }
 
@@ -1690,20 +1738,18 @@ def action_enable_winrm(host_id: int, db: Session = Depends(get_db), _=Depends(g
         "winrm set winrm/config/service '@{AllowUnencrypted=\"true\"}'\""
     )
 
-    # Monta credencial no formato impacket: domain/user:password@host
-    if domain:
-        creds = f"{domain}/{user}:{password}@{target_host}"
-    else:
-        creds = f"{user}:{password}@{target_host}"
-
-    # Encontra o script psexec do impacket
+    # Encontra o executor do impacket. Todos recebem -target-ip com o IP cuja
+    # identidade foi confirmada por SMB (o nome segue no alvo, para o SPN/NTLM).
     psexec_cmd = None
+    executor_label = None
+    target_ip_args = ["-target-ip", validated_ip]
 
     # 1. Tenta console scripts instalados pelo pip
     for name in ["psexec.py", "impacket-psexec", "psexec"]:
         found = shutil.which(name)
         if found:
-            psexec_cmd = [found, creds, ps_script]
+            psexec_cmd = [found, *target_ip_args, creds, ps_script]
+            executor_label = os.path.basename(found)
             break
 
     # 2. Tenta encontrar no pacote impacket
@@ -1716,7 +1762,8 @@ def action_enable_winrm(host_id: int, db: Session = Depends(get_db), _=Depends(g
                 os.path.join(pkg_path, "scripts", "psexec.py"),
             ]:
                 if os.path.isfile(candidate):
-                    psexec_cmd = [sys.executable, candidate, creds, ps_script]
+                    psexec_cmd = [sys.executable, candidate, *target_ip_args, creds, ps_script]
+                    executor_label = os.path.basename(candidate)
                     break
         except Exception:
             pass
@@ -1726,7 +1773,8 @@ def action_enable_winrm(host_id: int, db: Session = Depends(get_db), _=Depends(g
         for name in ["wmiexec.py", "impacket-wmiexec", "wmiexec"]:
             found = shutil.which(name)
             if found:
-                psexec_cmd = [found, creds, ps_script]
+                psexec_cmd = [found, *target_ip_args, creds, ps_script]
+                executor_label = os.path.basename(found)
                 break
 
     # 4. Último fallback: smbexec
@@ -1734,7 +1782,8 @@ def action_enable_winrm(host_id: int, db: Session = Depends(get_db), _=Depends(g
         for name in ["smbexec.py", "impacket-smbexec", "smbexec"]:
             found = shutil.which(name)
             if found:
-                psexec_cmd = [found, creds, ps_script]
+                psexec_cmd = [found, *target_ip_args, creds, ps_script]
+                executor_label = os.path.basename(found)
                 break
 
     if not psexec_cmd:
@@ -1744,48 +1793,19 @@ def action_enable_winrm(host_id: int, db: Session = Depends(get_db), _=Depends(g
             "hostname": host.hostname,
         }
 
-    # Verifica se porta SMB (445) está alcançável antes de tentar
-    import socket
-    try:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.settimeout(5)
-        # Resolve hostname primeiro
-        target_ip = target_host
-        try:
-            target_ip = socket.gethostbyname(target_host)
-        except socket.gaierror:
-            pass
-        result_sock = sock.connect_ex((target_ip, 445))
-        sock.close()
-        if result_sock != 0:
-            return {
-                "success": False,
-                "message": f"Porta SMB (445) fechada/inacessível em {target_host} (IP: {target_ip}). O PSExec precisa de SMB para funcionar. Verifique firewall do Windows.",
-                "hostname": host.hostname,
-                "debug": [f"Credenciais: {debug_creds}", f"Target: {target_ip}:445 → fechada"],
-            }
-    except socket.timeout:
-        return {
-            "success": False,
-            "message": f"Timeout ao testar porta SMB (445) em {target_host}. Host pode estar offline ou firewall bloqueando.",
-            "hostname": host.hostname,
-            "debug": [f"Credenciais: {debug_creds}"],
-        }
-    except Exception as e:
-        pass  # Continua mesmo sem conseguir testar a porta
-
     try:
         result = subprocess.run(
             psexec_cmd,
             capture_output=True, text=True, timeout=30
         )
 
-        output = (result.stdout or "") + (result.stderr or "")
+        # Output da máquina remota: sanitizado antes de voltar para a tela/log
+        output = scrub((result.stdout or "") + (result.stderr or ""))
 
-        # Debug info
+        # Debug sem nenhum argumento secreto (creds nunca entram aqui)
         debug = [
-            f"Credenciais: {debug_creds}",
-            f"Comando: {' '.join(psexec_cmd[:2])} [creds] [script]",
+            f"Alvo: {target_host} (IP validado por SMB: {validated_ip})",
+            f"Comando: {executor_label} -target-ip {validated_ip} [creds] [script]",
             f"Exit code: {result.returncode}",
         ]
 
@@ -1804,7 +1824,7 @@ def action_enable_winrm(host_id: int, db: Session = Depends(get_db), _=Depends(g
             }
         else:
             err_lines = output.strip().split("\n")[-8:]
-            err = " | ".join(line.strip() for line in err_lines if line.strip())
+            err = scrub(" | ".join(line.strip() for line in err_lines if line.strip()))
             debug.append(f"Output: {err[:300]}")
             return {
                 "success": False,
@@ -1817,7 +1837,7 @@ def action_enable_winrm(host_id: int, db: Session = Depends(get_db), _=Depends(g
         db.commit()
         return {"success": False, "message": f"Timeout (30s) ao ativar WinRM em {host.hostname}. Possível firewall bloqueando SMB (porta 445).", "hostname": host.hostname}
     except Exception as e:
-        return {"success": False, "message": f"Erro: {str(e)[:200]}", "hostname": host.hostname}
+        return {"success": False, "message": f"Erro: {scrub(str(e))[:200]}", "hostname": host.hostname}
 
 
 @router.get("/{host_id}")
