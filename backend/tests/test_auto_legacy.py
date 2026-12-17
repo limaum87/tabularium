@@ -6,7 +6,7 @@ Run in the PR backend container: python -m unittest discover -s tests -v
 import unittest
 from datetime import datetime, timedelta
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, null
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -66,6 +66,15 @@ class AutoLegacyTests(unittest.TestCase):
 
     def test_sem_last_seen_e_sem_created_at_nao_vira_legado(self):
         host_id = self.add_host("SEM-DATA", last_seen=None, created_at=None)
+        # O modelo tem default=datetime.utcnow em created_at: o insert pelo ORM
+        # preenche a data. Grava NULL real na coluna para exercitar o cenário.
+        self.db.query(Host).filter(Host.id == host_id).update(
+            {Host.created_at: null()}
+        )
+        self.db.commit()
+        host = self.get(host_id)
+        self.assertIsNone(host.last_seen)
+        self.assertIsNone(host.created_at)
         hosts._auto_legacy_check(self.db)
         self.assertFalse(self.get(host_id).is_legacy)
 
